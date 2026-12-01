@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: MIT
 # Copyright (c) 2026 Fabian Alejandro Ruiz Osorio (AlejoRuiz11)
-"""Command-line interface: `rotest compare MOVING REFERENCE` and `rotest ui`."""
+"""Command-line interface: `rotest compare MOVING REFERENCE`, `rotest benchmark` and `rotest ui`."""
 
 from __future__ import annotations
 
@@ -32,6 +32,13 @@ def _positive_int(text: str) -> int:
         raise argparse.ArgumentTypeError(f"invalid int value: {text!r}") from None
     if value < 1:
         raise argparse.ArgumentTypeError("must be >= 1")
+    return value
+
+
+def _chains(text: str) -> int:
+    value = _positive_int(text)
+    if value < 2:
+        raise argparse.ArgumentTypeError("must be >= 2 (convergence needs at least two chains)")
     return value
 
 
@@ -80,6 +87,41 @@ def build_parser() -> argparse.ArgumentParser:
         ),
     )
     cmp.add_argument("--out", default="results", help="output directory (default: %(default)s)")
+    bench = sub.add_parser(
+        "benchmark",
+        help="measure how often the 95% intervals contain the true angle (synthetic pairs)",
+        description=(
+            "Coverage benchmark on synthetic pairs with a known angle. Writes benchmark.csv, "
+            "benchmark.md and coverage.png into --out. Timings: --quick with bootstrap takes "
+            "about a minute; a full run with bayes takes tens of minutes."
+        ),
+    )
+    bench.add_argument(
+        "--method",
+        choices=("bootstrap", "bayes", "both"),
+        default="bootstrap",
+        help="methods to evaluate; bayes needs the optional 'bayes' extra (default: %(default)s)",
+    )
+    bench.add_argument(
+        "--quick",
+        action="store_true",
+        help="only the 100-inlier scenarios and few replicates (unless --replicates is given)",
+    )
+    bench.add_argument(
+        "--replicates",
+        type=_positive_int,
+        default=None,
+        help="replicates per scenario (default: 100, or 5 with --quick)",
+    )
+    bench.add_argument("--seed", type=int, default=0, help="random seed (default: %(default)s)")
+    bench.add_argument(
+        "--chains", type=_chains, default=2, help="bayes chains, at least 2 (default: %(default)s)"
+    )
+    bench.add_argument(
+        "--draws", type=_positive_int, default=500,
+        help="bayes draws per chain, same number of tuning steps (default: %(default)s)",
+    )  # fmt: skip
+    bench.add_argument("--out", default="bench", help="output directory (default: %(default)s)")
     ui = sub.add_parser(
         "ui",
         help="launch the optional local web interface (needs the 'ui' extra)",
@@ -109,11 +151,50 @@ def _run_ui(port: int) -> int:
     return subprocess.run(cmd, check=False).returncode
 
 
+def _run_benchmark(args: argparse.Namespace) -> int:
+    """Run the coverage benchmark and print its table."""
+    # Imported here: it pulls in Matplotlib, which `compare` does not need.
+    from rotest import benchmark
+
+    if args.method != "bootstrap" and not bayes_available():
+        print(
+            f"error: --method {args.method} needs the optional 'bayes' extra; {INSTALL_HINT}",
+            file=sys.stderr,
+        )
+        return 1
+    methods = benchmark.METHODS if args.method == "both" else (args.method,)
+    scenarios = benchmark.QUICK_SCENARIOS if args.quick else benchmark.SCENARIOS
+    replicates = args.replicates
+    if replicates is None:
+        replicates = benchmark.QUICK_REPLICATES if args.quick else benchmark.REPLICATES
+    try:
+        summaries = benchmark.run_benchmark(
+            methods, scenarios, replicates, seed=args.seed, chains=args.chains, draws=args.draws
+        )
+        settings = {
+            "methods": ", ".join(methods),
+            "scenarios": ", ".join(s.name for s in scenarios),
+            "replicates": replicates,
+            "seed": args.seed,
+            "chains": args.chains,
+            "draws": args.draws,
+        }
+        benchmark.write_benchmark(args.out, summaries, settings)
+    except (BayesUnavailableError, RuntimeError, ValueError, OSError) as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 1
+    print(benchmark.format_table(summaries))
+    print(f"outputs written to {args.out}")
+    return 0
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     """Run the CLI; returns the process exit code (0 ok, 1 failure, 2 bad usage)."""
     args = build_parser().parse_args(argv)
     if args.command == "ui":
         return _run_ui(args.port)
+    if args.command == "benchmark":
+        return _run_benchmark(args)
     if args.method != "bootstrap" and not bayes_available():
         print(
             f"error: --method {args.method} needs the optional 'bayes' extra; {INSTALL_HINT}",

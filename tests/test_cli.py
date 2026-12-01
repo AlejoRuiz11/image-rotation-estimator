@@ -258,3 +258,52 @@ def test_method_bayes_only(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -
     data = json.loads((out / "results.json").read_text(encoding="utf-8"))
     assert data["interval_method"] == "bayes"
     assert data["bayes"] is not None
+
+
+def _fast_benchmark(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Keep the bootstrap cheap: the CLI does not expose `n_boot`."""
+    from functools import partial
+
+    from rotest import benchmark
+
+    monkeypatch.setattr(benchmark, "run_benchmark", partial(benchmark.run_benchmark, n_boot=50))
+
+
+def test_benchmark_quick_bootstrap_writes_outputs(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _fast_benchmark(monkeypatch)
+    out = tmp_path / "bench"
+    assert main(["benchmark", "--quick", "--replicates", "1", "--out", str(out)]) == 0
+    lines = capsys.readouterr().out.splitlines()
+    assert lines[0].startswith("| Scenario | Inliers |")
+    assert lines[-1] == f"outputs written to {out}"
+    assert sorted(p.name for p in out.iterdir()) == ["benchmark.csv", "benchmark.md", "coverage.png"]
+    assert "n100_c0" in (out / "benchmark.md").read_text(encoding="utf-8")
+
+
+def test_benchmark_bayes_without_extra_fails_cleanly(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr("rotest.cli.bayes_available", lambda: False)
+    out = tmp_path / "bench"
+    assert main(["benchmark", "--method", "both", "--quick", "--out", str(out)]) == 1
+    err = capsys.readouterr().err
+    assert err == f"error: --method both needs the optional 'bayes' extra; {INSTALL_HINT}\n"
+    assert not out.exists()
+
+
+def test_benchmark_single_chain_exits_2() -> None:
+    with pytest.raises(SystemExit) as exc:
+        main(["benchmark", "--chains", "1"])
+    assert exc.value.code == 2
+
+
+@pytest.mark.bayes
+def test_benchmark_both_quick(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    out = tmp_path / "bench"
+    args = ["benchmark", "--method", "both", "--quick", "--replicates", "2", "--draws", "200"]
+    assert main([*args, "--out", str(out)]) == 0
+    text = capsys.readouterr().out
+    assert "bootstrap" in text and "bayes" in text
+    assert (out / "coverage.png").exists()

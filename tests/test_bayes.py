@@ -81,7 +81,7 @@ def test_fit_bayes_without_pymc_raises_clear_error(monkeypatch: pytest.MonkeyPat
         importlib.util, "find_spec", lambda name, *a: None if name == "pymc" else real_find_spec(name, *a)
     )
     assert not bayes.bayes_available()
-    with pytest.raises(BayesUnavailableError, match=r"uv sync --extra bayes"):
+    with pytest.raises(BayesUnavailableError, match=r"uv sync --all-extras \(or: pip install 'rotest\[bayes\]'\)"):
         fit_bayes(_make_result(10.0))
 
 

@@ -97,9 +97,11 @@ def test_compare_output_format_and_json_keys(
     assert set(data) == {
         "schema_version", "angle_cw_deg", "angle_ci95", "scale", "translation_px",
         "inliers", "matches", "residual_rms_px", "warnings",
-        "angle_uncertainty_deg", "spatial_check",
+        "angle_uncertainty_deg", "spatial_check", "interval_method", "bayes",
     }
-    assert data["schema_version"] == 2
+    assert data["schema_version"] == 3
+    assert data["interval_method"] == "bootstrap"
+    assert data["bayes"] is None
 
 
 def _write_mask(tmp_path: Path) -> Path:

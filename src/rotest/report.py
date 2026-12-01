@@ -11,11 +11,12 @@ import cv2
 import numpy as np
 from numpy.typing import NDArray
 
+from rotest.bayes import BayesFit, bayes_warnings
 from rotest.io import Prepared
 from rotest.register import Result
 from rotest.uncertainty import SpatialCheck, angle_uncertainty
 
-SCHEMA_VERSION = 2
+SCHEMA_VERSION = 3
 SPATIAL_DEV_WARN_DEG = 0.05
 MIN_INLIERS_WARN = 30
 MAX_RESIDUAL_WARN_PX = 3.0
@@ -23,7 +24,9 @@ SCALE_RANGE = (0.5, 2.0)
 TILE_PX = 64
 
 
-def quality_warnings(result: Result, spatial: SpatialCheck) -> list[str]:
+def quality_warnings(
+    result: Result, spatial: SpatialCheck, bayes: BayesFit | None = None
+) -> list[str]:
     """Quality warnings (not errors); the result is still reported."""
     warnings: list[str] = []
     if result.inliers < MIN_INLIERS_WARN:
@@ -47,6 +50,8 @@ def quality_warnings(result: Result, spatial: SpatialCheck) -> list[str]:
             f"spatial inconsistency: region angles deviate up to {dev:.3f} deg beyond their "
             f"noise (> {SPATIAL_DEV_WARN_DEG:g} deg); possible non-rigid distortion"
         )
+    if bayes is not None:
+        warnings.extend(bayes_warnings(bayes))
     return warnings
 
 
@@ -70,7 +75,10 @@ def _fmt(value: float | None, digits: int) -> str:
     return "n/a" if value is None else f"{value:.{digits}f}"
 
 
-def _spatial_lines(ci: tuple[float, float], spatial: SpatialCheck) -> list[str]:
+def _spatial_lines(
+    ci: tuple[float, float], spatial: SpatialCheck, method: str
+) -> list[str]:
+    half_width = "bootstrap half-width" if method == "bootstrap" else "credible half-width"
     lines = [
         "## Spatial consistency",
         "",
@@ -93,7 +101,34 @@ def _spatial_lines(ci: tuple[float, float], spatial: SpatialCheck) -> list[str]:
         f"- Spatial deviation beyond noise (deg): {_fmt(spatial.angle_dev_deg, 3)}",
         (
             f"- Total angle uncertainty (deg): +-{angle_uncertainty(ci, spatial):.3f}"
-            " (bootstrap half-width + spatial deviation)"
+            f" ({half_width} + spatial deviation)"
+        ),
+        "",
+    ]
+    return lines
+
+
+def _comparison_lines(
+    result: Result, boot_ci: tuple[float, float] | None, bayes: BayesFit
+) -> list[str]:
+    lines = [
+        "## Uncertainty: bootstrap vs Bayesian",
+        "",
+        "| Method | Center (deg) | 95% interval (deg) | Half-width (deg) |",
+        "|---|---:|---|---:|",
+    ]
+    rows = []
+    if boot_ci is not None:
+        rows.append(("Bootstrap", result.angle_cw_deg, boot_ci))
+    rows.append(("Bayesian (posterior median)", bayes.angle_median_deg, bayes.ci95))
+    for name, center, (lo, hi) in rows:
+        lines.append(f"| {name} | {center:.3f} | [{lo:.3f}, {hi:.3f}] | {(hi - lo) / 2:.3f} |")
+    lines += [
+        "",
+        (
+            f"- Diagnostics: R-hat {bayes.r_hat_max:.3f}, "
+            f"ESS bulk/tail {bayes.ess_bulk_min:.0f}/{bayes.ess_tail_min:.0f}, "
+            f"divergences {bayes.divergences}, nu {bayes.nu:.1f}, sigma (px) {bayes.sigma_px:.2f}"
         ),
         "",
     ]
@@ -101,7 +136,13 @@ def _spatial_lines(ci: tuple[float, float], spatial: SpatialCheck) -> list[str]:
 
 
 def _summary(
-    result: Result, ci: tuple[float, float], spatial: SpatialCheck, warnings: list[str]
+    result: Result,
+    ci: tuple[float, float],
+    method: str,
+    boot_ci: tuple[float, float] | None,
+    spatial: SpatialCheck,
+    warnings: list[str],
+    bayes: BayesFit | None,
 ) -> str:
     tx, ty = result.translation_px
     lines = [
@@ -111,12 +152,14 @@ def _summary(
         "",
         f"- Angle (clockwise, deg): {result.angle_cw_deg:.3f}",
         f"- 95% interval (deg): [{ci[0]:.3f}, {ci[1]:.3f}]",
+        f"- Interval method: {method}",
         f"- Scale: {result.scale:.4f}",
         f"- Translation (px, original reference): [{tx:.2f}, {ty:.2f}]",
         f"- Inliers / matches: {result.inliers} / {result.matches}",
         f"- Residual RMS (working px): {result.residual_rms_px:.2f}",
         "",
-        *_spatial_lines(ci, spatial),
+        *([] if bayes is None else _comparison_lines(result, boot_ci, bayes)),
+        *_spatial_lines(ci, spatial, method),
         "## Warnings",
         "",
     ]
@@ -133,9 +176,31 @@ def _summary(
         "  error. The spatial check estimates systematic error from disagreement between image",
         "  quadrants; the total uncertainty adds both.",
         "- overlay.png and checkerboard.png are grayscale at the reference working resolution.",
-        "",
     ]
+    if bayes is not None:
+        lines += [
+            "- The Bayesian interval comes from a linear model with Student-t noise and weak priors,",
+            "  sampled with NUTS; it covers matching noise, not systematic error.",
+        ]
+    lines.append("")
     return "\n".join(lines)
+
+
+def _bayes_block(bayes: BayesFit) -> dict[str, object]:
+    return {
+        "angle_median_deg": bayes.angle_median_deg,
+        "angle_mean_deg": bayes.angle_mean_deg,
+        "ci95": [bayes.ci95[0], bayes.ci95[1]],
+        "nu": bayes.nu,
+        "sigma_px": bayes.sigma_px,
+        "r_hat_max": bayes.r_hat_max,
+        "ess_bulk_min": bayes.ess_bulk_min,
+        "ess_tail_min": bayes.ess_tail_min,
+        "divergences": bayes.divergences,
+        "chains": bayes.chains,
+        "draws": bayes.draws,
+        "tune": bayes.tune,
+    }
 
 
 def write_report(
@@ -143,25 +208,36 @@ def write_report(
     moving: Prepared,
     reference: Prepared,
     result: Result,
-    angle_ci95: tuple[float, float],
+    angle_ci95: tuple[float, float] | None,
     spatial: SpatialCheck,
+    bayes: BayesFit | None = None,
 ) -> list[str]:
-    """Write all outputs into `out_dir` (created if missing); return the warnings."""
+    """Write all outputs into `out_dir` (created if missing); return the warnings.
+
+    The main interval is the bootstrap one if given, else the Bayesian credible interval.
+    """
+    if angle_ci95 is None and bayes is None:
+        raise ValueError("write_report needs a bootstrap interval, a Bayesian fit, or both")
+    if angle_ci95 is not None:
+        method, main_ci = "bootstrap", angle_ci95
+    else:
+        assert bayes is not None
+        method, main_ci = "bayes", bayes.ci95
     out = Path(out_dir)
     out.mkdir(parents=True, exist_ok=True)
-    warnings = quality_warnings(result, spatial)
+    warnings = quality_warnings(result, spatial, bayes)
 
     data = {
         "schema_version": SCHEMA_VERSION,
         "angle_cw_deg": result.angle_cw_deg,
-        "angle_ci95": [angle_ci95[0], angle_ci95[1]],
+        "angle_ci95": [main_ci[0], main_ci[1]],
         "scale": result.scale,
         "translation_px": list(result.translation_px),
         "inliers": result.inliers,
         "matches": result.matches,
         "residual_rms_px": result.residual_rms_px,
         "warnings": warnings,
-        "angle_uncertainty_deg": angle_uncertainty(angle_ci95, spatial),
+        "angle_uncertainty_deg": angle_uncertainty(main_ci, spatial),
         "spatial_check": {
             "angle_dev_deg": spatial.angle_dev_deg,
             "regions": [
@@ -175,6 +251,8 @@ def write_report(
                 for r in spatial.regions
             ],
         },
+        "interval_method": method,
+        "bayes": None if bayes is None else _bayes_block(bayes),
     }
     (out / "results.json").write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
 
@@ -187,5 +265,5 @@ def write_report(
         if not cv2.imwrite(str(out / name), img):
             raise OSError(f"could not write {out / name}")
 
-    (out / "summary.md").write_text(_summary(result, angle_ci95, spatial, warnings), encoding="utf-8")
+    (out / "summary.md").write_text(_summary(result, main_ci, method, angle_ci95, spatial, warnings, bayes), encoding="utf-8")
     return warnings

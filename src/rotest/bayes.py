@@ -40,7 +40,7 @@ NU_PRIOR = (2.0, 0.1)
 RHAT_WARN = 1.01
 RHAT_FAIL = 1.1
 ESS_PER_CHAIN = 100
-INSTALL_HINT = "install it with: uv sync --extra bayes"
+INSTALL_HINT = "install it with: uv sync --all-extras (or: pip install 'rotest[bayes]')"
 
 _NOISY_LOGGERS = ("pymc", "pytensor")
 _PARAMS = ["a", "b", "tx", "ty", "sigma", "nu"]

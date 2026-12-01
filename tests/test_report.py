@@ -10,6 +10,7 @@ import cv2
 import numpy as np
 import pytest
 
+from rotest.bayes import BayesFit
 from rotest.geometry import to_matrix
 from rotest.io import Prepared
 from rotest.register import Result
@@ -63,10 +64,11 @@ def test_all_outputs_and_schema(tmp_path: Path) -> None:
     assert list(data) == [
         "schema_version", "angle_cw_deg", "angle_ci95", "scale", "translation_px", "inliers",
         "matches", "residual_rms_px", "warnings", "angle_uncertainty_deg", "spatial_check",
+        "interval_method", "bayes",
     ]
     assert data.pop("angle_uncertainty_deg") == pytest.approx(0.094)
     assert data == {
-        "schema_version": 2,
+        "schema_version": 3,
         "angle_cw_deg": 6.21,
         "angle_ci95": [6.12, 6.30],
         "scale": 1.004,
@@ -88,6 +90,8 @@ def test_all_outputs_and_schema(tmp_path: Path) -> None:
                 for r in spatial.regions
             ],
         },
+        "interval_method": "bootstrap",
+        "bayes": None,
     }
     summary = (out / "summary.md").read_text(encoding="utf-8")
     assert "[6.120, 6.300]" in summary
@@ -173,3 +177,75 @@ def test_unfitted_region_is_null(tmp_path: Path) -> None:
     assert data["angle_uncertainty_deg"] == pytest.approx(0.5)
     summary = (tmp_path / "summary.md").read_text(encoding="utf-8")
     assert "| top_left | 5 | n/a | n/a | n/a |" in summary
+
+
+def _bayes_fit(**overrides: object) -> BayesFit:
+    base = BayesFit(
+        angles=np.array([6.1, 6.2, 6.3]),
+        angle_median_deg=6.2,
+        angle_mean_deg=6.21,
+        ci95=(6.0, 6.4),
+        nu=12.3,
+        sigma_px=0.8,
+        r_hat_max=1.002,
+        ess_bulk_min=2500.0,
+        ess_tail_min=2100.0,
+        divergences=0,
+        chains=4,
+        draws=1000,
+        tune=1000,
+    )
+    return replace(base, **overrides)  # type: ignore[arg-type]
+
+
+def _read(out: Path) -> tuple[dict, str]:
+    data = json.loads((out / "results.json").read_text(encoding="utf-8"))
+    return data, (out / "summary.md").read_text(encoding="utf-8")
+
+
+def test_bootstrap_and_bayes(tmp_path: Path) -> None:
+    write_report(tmp_path, _prepared(1), _prepared(2), _result(), (6.12, 6.30), _spatial(), _bayes_fit())
+    data, summary = _read(tmp_path)
+    assert data["interval_method"] == "bootstrap"
+    assert data["angle_ci95"] == [6.12, 6.30]
+    assert data["bayes"]["ci95"] == [6.0, 6.4]
+    assert set(data["bayes"]) == {
+        "angle_median_deg", "angle_mean_deg", "ci95", "nu", "sigma_px", "r_hat_max",
+        "ess_bulk_min", "ess_tail_min", "divergences", "chains", "draws", "tune",
+    }
+    assert "- Interval method: bootstrap" in summary
+    assert "## Uncertainty: bootstrap vs Bayesian" in summary
+    assert "| Bootstrap | 6.210 | [6.120, 6.300] | 0.090 |" in summary
+    assert "| Bayesian (posterior median) | 6.200 | [6.000, 6.400] | 0.200 |" in summary
+
+
+def test_bayes_only(tmp_path: Path) -> None:
+    write_report(tmp_path, _prepared(1), _prepared(2), _result(), None, _spatial(), _bayes_fit())
+    data, summary = _read(tmp_path)
+    assert data["interval_method"] == "bayes"
+    assert data["angle_ci95"] == [6.0, 6.4]
+    assert data["angle_uncertainty_deg"] == pytest.approx(0.2 + 0.004)
+    assert "- Interval method: bayes" in summary
+    assert "[6.000, 6.400]" in summary
+    assert "| Bootstrap |" not in summary
+
+
+def test_no_interval_raises(tmp_path: Path) -> None:
+    with pytest.raises(ValueError):
+        write_report(tmp_path, _prepared(1), _prepared(2), _result(), None, _spatial())
+
+
+def test_summary_without_bayes_has_no_comparison(tmp_path: Path) -> None:
+    write_report(tmp_path, _prepared(1), _prepared(2), _result(), (6.0, 7.0), _spatial())
+    assert "bootstrap vs Bayesian" not in _read(tmp_path)[1]
+
+
+def test_bayes_warnings_reach_outputs(tmp_path: Path) -> None:
+    fit = _bayes_fit(divergences=3)
+    assert quality_warnings(_result(), _spatial(), fit)[-1] == (
+        "bayes: 3 divergent transitions; posterior may be biased"
+    )
+    write_report(tmp_path, _prepared(1), _prepared(2), _result(), (6.0, 7.0), _spatial(), fit)
+    data, summary = _read(tmp_path)
+    assert data["warnings"] == ["bayes: 3 divergent transitions; posterior may be biased"]
+    assert "- bayes: 3 divergent transitions" in summary

@@ -196,7 +196,7 @@ def format_table(summaries: Sequence[Summary]) -> str:
     """Markdown table with one row per scenario and method."""
     known = {s.name: s for s in SCENARIOS}
     lines = [
-        ("| Scenario | Inliers | Outliers | Method | Coverage | ±SE | Mean width (deg) "
+        ("| Scenario | Inliers | Outliers | Method | Coverage | +/-SE | Mean width (deg) "
          "| Median time (s) | Failures |"),
         "|---|---|---|---|---|---|---|---|---|",
     ]

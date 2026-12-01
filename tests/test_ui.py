@@ -3,6 +3,7 @@
 """UI tests: pure helpers and the Streamlit app via AppTest (no browser, no network)."""
 
 import json
+from dataclasses import replace
 from pathlib import Path
 
 import cv2
@@ -11,6 +12,7 @@ import pytest
 
 pytest.importorskip("streamlit")
 
+from rotest.bayes import BayesFit
 from rotest.cli import main
 from rotest.geometry import to_matrix
 from rotest.ui import (
@@ -22,8 +24,11 @@ from rotest.ui import (
     blend,
     build_views,
     checkerboard_view,
+    comparison_rows,
+    diagnostics_text,
     draw_matches,
     histogram_figure,
+    methods_available,
     overall_fraction,
     read_outputs,
     residual_figure,
@@ -33,6 +38,7 @@ from rotest.ui import (
     sign_test,
     split_view,
 )
+from rotest.uncertainty import ci95_from_angles
 
 
 def _pair(tmp_path: Path, rotate_deg: float = 10.0) -> tuple[Path, Path]:
@@ -54,8 +60,8 @@ def _pair(tmp_path: Path, rotate_deg: float = 10.0) -> tuple[Path, Path]:
 def test_overall_fraction_by_hand() -> None:
     assert overall_fraction("load", 0.0) == 0.0
     assert overall_fraction("report", 1.0) == 1.0
-    assert overall_fraction("match", 0.5) == pytest.approx(3.5 / 9)
-    assert set(STAGES) == set(STAGE_LABELS) and len(STAGES) == 9
+    assert overall_fraction("match", 0.5) == pytest.approx(3.5 / 10)
+    assert set(STAGES) == set(STAGE_LABELS) and len(STAGES) == 10
     assert STAGE_LABELS["spatial"] == "Checking spatial consistency"
 
 
@@ -73,7 +79,7 @@ def test_run_pipeline_matches_cli_and_orders_events(tmp_path: Path) -> None:
     order = [STAGES.index(s) for s, _ in events]
     assert order == sorted(order)
     assert events[0] == ("load", 0.0) and events[-1] == ("report", 1.0)
-    assert {s for s, _ in events} == set(STAGES)
+    assert {s for s, _ in events} == set(STAGES) - {"bayes"}  # the posterior only runs on request
     assert run.uncertainty > 0
 
 
@@ -187,3 +193,67 @@ def test_read_outputs_returns_the_four_files(tmp_path: Path) -> None:
     assert set(read_outputs(tmp_path / "out")) == {
         "results.json", "summary.md", "overlay.png", "checkerboard.png"
     }  # fmt: skip
+
+
+def _fit(angles: np.ndarray) -> BayesFit:
+    return BayesFit(
+        angles=angles, angle_median_deg=10.02, angle_mean_deg=10.01, ci95=(9.9, 10.14),
+        nu=4.0, sigma_px=0.5, r_hat_max=1.002, ess_bulk_min=800.0, ess_tail_min=600.0,
+        divergences=0, chains=2, draws=500, tune=500,
+    )  # fmt: skip
+
+
+def test_methods_available_without_pymc_offers_only_bootstrap(monkeypatch) -> None:
+    monkeypatch.setattr("rotest.ui.bayes_available", lambda: False)
+    assert methods_available() == ("bootstrap",)
+    monkeypatch.setattr("rotest.ui.bayes_available", lambda: True)
+    assert methods_available() == ("bootstrap", "bayes", "both")
+
+
+def test_run_pipeline_default_is_bootstrap_only(tmp_path: Path) -> None:
+    mov, ref = _pair(tmp_path)
+    run = run_pipeline(mov, ref, None, work_size=512)
+    assert run.method == "bootstrap" and run.bayes is None and run.boot_angles is not None
+    assert run.ci == ci95_from_angles(run.boot_angles)
+    assert [r["Method"] for r in comparison_rows(run)] == ["Bootstrap (estimate)"]
+    with pytest.raises(ValueError, match="unknown method"):
+        run_pipeline(mov, ref, None, work_size=512, method="nope")
+
+
+def test_comparison_rows_and_overlaid_histogram_by_hand(tmp_path: Path) -> None:
+    mov, ref = _pair(tmp_path)
+    run = run_pipeline(mov, ref, None, work_size=512)
+    fit = _fit(np.random.default_rng(0).normal(10.02, 0.05, 200))
+    both = replace(run, method="both", bayes=fit)
+    rows = comparison_rows(both)
+    assert [r["Method"] for r in rows] == ["Bootstrap (estimate)", "Bayesian (posterior median)"]
+    assert rows[1]["Angle (deg)"] == "10.020"
+    assert rows[1]["95% interval (deg)"] == "9.900 to 10.140"
+    assert rows[1]["Half-width (deg)"] == "0.1200"
+    only = replace(run, method="bayes", bayes=fit, boot_angles=None, ci=fit.ci95)
+    assert [r["Method"] for r in comparison_rows(only)] == ["Bayesian (posterior median)"]
+    assert "R-hat 1.002" in diagnostics_text(fit) and "ESS 600" in diagnostics_text(fit)
+    fig = histogram_figure(run.boot_angles, run.ci, run.result.angle_cw_deg, fit)
+    labels = fig.axes[0].get_legend_handles_labels()[1]
+    assert "bootstrap" in labels and "posterior" in labels
+    assert histogram_figure(None, fit.ci95, 10.02, fit).axes
+
+
+@pytest.mark.bayes
+def test_run_pipeline_both_matches_cli_and_orders_events(tmp_path: Path) -> None:
+    pytest.importorskip("pymc")
+    mov, ref = _pair(tmp_path)
+    events: list[str] = []
+    out_ui, out_cli = tmp_path / "ui", tmp_path / "cli"
+    run = run_pipeline(
+        mov, ref, out_ui, work_size=512, method="both", progress=lambda s, f: events.append(s)
+    )
+    assert main(
+        ["compare", str(mov), str(ref), "--work-size", "512", "--method", "both", "--out", str(out_cli)]
+    ) == 0  # fmt: skip
+    assert json.loads((out_ui / "results.json").read_text()) == json.loads(
+        (out_cli / "results.json").read_text()
+    )
+    order = [STAGES.index(s) for s in events]
+    assert order == sorted(order) and set(events) == set(STAGES)
+    assert run.bayes is not None and run.boot_angles is not None

@@ -21,6 +21,7 @@ from matplotlib.figure import Figure
 from numpy.typing import NDArray
 
 import rotest
+from rotest.bayes import INSTALL_HINT, BayesFit, bayes_available, fit_bayes
 from rotest.geometry import normalize_angle
 from rotest.io import DEFAULT_WORK_SIZE, Prepared, prepare
 from rotest.register import (
@@ -58,6 +59,7 @@ STAGES: tuple[str, ...] = (
     "ransac",
     "refine",
     "bootstrap",
+    "bayes",
     "spatial",
     "report",
 )
@@ -69,11 +71,24 @@ STAGE_LABELS: dict[str, str] = {
     "ransac": "RANSAC",
     "refine": "Refining",
     "bootstrap": "Bootstrap",
+    "bayes": "Bayesian posterior (NUTS)",
     "spatial": "Checking spatial consistency",
     "report": "Writing reports",
 }
 
+METHODS: tuple[str, ...] = ("bootstrap", "bayes", "both")
+METHOD_LABELS: dict[str, str] = {
+    "bootstrap": "Bootstrap",
+    "bayes": "Bayesian (needs the 'bayes' extra)",
+    "both": "Both, side by side (needs the 'bayes' extra)",
+}
+
 ProgressFn = Callable[[str, float], None]
+
+
+def methods_available() -> tuple[str, ...]:
+    """Methods the UI can run: PyMC is optional, so without it only the bootstrap is offered."""
+    return METHODS if bayes_available() else ("bootstrap",)
 
 
 def overall_fraction(stage: str, fraction: float) -> float:
@@ -88,11 +103,13 @@ class Run:
     moving: Prepared
     reference: Prepared
     result: Result
-    ci: tuple[float, float]
+    ci: tuple[float, float]  # main interval: bootstrap, or the credible interval with `bayes`
     spatial: SpatialCheck
     uncertainty: float
     warnings: list[str]
-    boot_angles: NDArray[np.float64]
+    boot_angles: NDArray[np.float64] | None  # None when the bootstrap did not run
+    method: str = "bootstrap"
+    bayes: BayesFit | None = None
 
 
 def run_pipeline(
@@ -104,8 +121,11 @@ def run_pipeline(
     work_size: int = DEFAULT_WORK_SIZE,
     threads: int | None = None,
     progress: ProgressFn | None = None,
+    method: str = "bootstrap",
 ) -> Run:
     """Same calls and defaults as `rotest compare`; without `out_dir` no report is written."""
+    if method not in METHODS:
+        raise ValueError(f"unknown method {method!r}; choose one of {', '.join(METHODS)}")
 
     def emit(stage: str, fraction: float) -> None:
         if progress:
@@ -117,17 +137,61 @@ def run_pipeline(
     reference = prepare(reference_path, mask_reference, work_size)
     emit("load", 1.0)
     result = register(moving, reference, progress=progress)
-    boot_angles = bootstrap_angles(result, progress=progress)
-    ci = ci95_from_angles(boot_angles)
+    boot_angles = bootstrap_angles(result, progress=progress) if method != "bayes" else None
+    boot_ci = None if boot_angles is None else ci95_from_angles(boot_angles)
+    bayes = fit_bayes(result, progress=progress) if method != "bootstrap" else None
     spatial = spatial_check(result, progress=progress)
+    if boot_ci is not None:
+        ci = boot_ci
+    else:
+        assert bayes is not None
+        ci = bayes.ci95
     if out_dir is not None:
         emit("report", 0.0)
-        warnings = write_report(out_dir, moving, reference, result, ci, spatial)
+        warnings = write_report(out_dir, moving, reference, result, boot_ci, spatial, bayes)
         emit("report", 1.0)
     else:
-        warnings = quality_warnings(result, spatial)
+        warnings = quality_warnings(result, spatial, bayes)
     uncertainty = angle_uncertainty(ci, spatial)
-    return Run(moving, reference, result, ci, spatial, uncertainty, warnings, boot_angles)
+    return Run(
+        moving, reference, result, ci, spatial, uncertainty, warnings, boot_angles, method, bayes
+    )
+
+
+def comparison_rows(run: Run) -> list[dict[str, str]]:
+    """Rows of the side-by-side table: one per interval method that ran."""
+    rows: list[dict[str, str]] = []
+    if run.boot_angles is not None:
+        low, high = ci95_from_angles(run.boot_angles)
+        rows.append(
+            {
+                "Method": "Bootstrap (estimate)",
+                "Angle (deg)": f"{run.result.angle_cw_deg:.3f}",
+                "95% interval (deg)": f"{low:.3f} to {high:.3f}",
+                "Half-width (deg)": f"{(high - low) / 2:.4f}",
+            }
+        )
+    if run.bayes is not None:
+        low, high = run.bayes.ci95
+        rows.append(
+            {
+                "Method": "Bayesian (posterior median)",
+                "Angle (deg)": f"{run.bayes.angle_median_deg:.3f}",
+                "95% interval (deg)": f"{low:.3f} to {high:.3f}",
+                "Half-width (deg)": f"{(high - low) / 2:.4f}",
+            }
+        )
+    return rows
+
+
+def diagnostics_text(fit: BayesFit) -> str:
+    """One-line summary of the sampler diagnostics and the fitted noise model."""
+    ess = min(fit.ess_bulk_min, fit.ess_tail_min)
+    return (
+        f"R-hat {fit.r_hat_max:.3f}, ESS {ess:.0f}, divergences {fit.divergences}, "
+        f"nu {fit.nu:.1f}, sigma {fit.sigma_px:.2f} px "
+        f"({fit.chains} chains x {fit.draws} draws, {fit.tune} tuning)"
+    )
 
 
 @dataclass(frozen=True)
@@ -234,17 +298,31 @@ def checkerboard_view(views: Views) -> NDArray[np.uint8]:
 
 
 def histogram_figure(
-    boot_angles: NDArray[np.float64], ci: tuple[float, float], angle_deg: float
+    boot_angles: NDArray[np.float64] | None,
+    ci: tuple[float, float],
+    angle_deg: float,
+    bayes: BayesFit | None = None,
 ) -> Figure:
-    """Histogram of the bootstrap angles with the estimate and the 95% interval marked."""
+    """Bootstrap angles and/or posterior draws on the same bins, with the estimate and intervals.
+
+    `ci` is the bootstrap interval; the posterior interval comes from `bayes`. Shared bins keep
+    the two distributions comparable when both are drawn.
+    """
     fig = Figure(figsize=(6, 3))
     ax = fig.subplots()
-    ax.hist(boot_angles, bins=40, color="0.7")
+    parts = [a for a in (boot_angles, None if bayes is None else bayes.angles) if a is not None]
+    bins = np.histogram_bin_edges(np.concatenate(parts), bins=40)
+    if boot_angles is not None:
+        ax.hist(boot_angles, bins=bins, color="0.7", alpha=0.7, label="bootstrap")
+        ax.axvline(ci[0], color="r", linestyle="--", label="bootstrap 95% interval")
+        ax.axvline(ci[1], color="r", linestyle="--")
+    if bayes is not None:
+        ax.hist(bayes.angles, bins=bins, color="tab:blue", alpha=0.5, label="posterior")
+        ax.axvline(bayes.ci95[0], color="b", linestyle=":", label="credible 95% interval")
+        ax.axvline(bayes.ci95[1], color="b", linestyle=":")
     ax.axvline(angle_deg, color="k", label="estimate")
-    ax.axvline(ci[0], color="r", linestyle="--", label="95% interval")
-    ax.axvline(ci[1], color="r", linestyle="--")
     ax.set_xlabel("clockwise angle (deg)")
-    ax.set_ylabel("resamples")
+    ax.set_ylabel("samples")
     ax.legend()
     fig.tight_layout()
     return fig
@@ -290,6 +368,16 @@ def _app() -> None:
     st.caption("Runs locally: nothing is uploaded anywhere.")
     st.caption(f"rotest {rotest.__version__} · {rotest.__copyright__} · MIT License")
 
+    available = methods_available()
+    method = st.sidebar.radio(
+        "Interval method",
+        available,
+        format_func=lambda m: METHOD_LABELS[m],
+        help="The Bayesian posterior takes minutes; the bootstrap takes seconds.",
+    )
+    if len(available) < len(METHODS):
+        st.sidebar.info(f"Bayesian method unavailable: {INSTALL_HINT}")
+
     col_a, col_b = st.columns(2)
     moving_up = col_a.file_uploader("Moving image", key="moving")
     reference_up = col_b.file_uploader("Reference image", key="reference")
@@ -334,11 +422,11 @@ def _app() -> None:
                 "work_size": work_size,
                 "threads": threads,
             }
-            run = run_pipeline(mov, ref, out_text, progress=callback, **common)  # type: ignore[arg-type]
+            run = run_pipeline(mov, ref, out_text, progress=callback, method=method, **common)  # type: ignore[arg-type]
             rotated = None
             if rotated_up is not None:
                 rot = _save_upload(workdir, "rotated", rotated_up)
-                rotated = run_pipeline(rot, ref, None, progress=callback, **common)  # type: ignore[arg-type]
+                rotated = run_pipeline(rot, ref, None, progress=callback, method=method, **common)  # type: ignore[arg-type]
             st.session_state["run"] = run
             st.session_state["views"] = build_views(run)
             st.session_state["downloads"] = read_outputs(out_text)
@@ -377,9 +465,12 @@ def _app() -> None:
     st.caption("Checkerboard: tiles alternate between the reference and the aligned moving image.")
     st.image(checkerboard_view(views))
 
-    st.header("Bootstrap angles")
-    st.caption("Angles of the resampled fits; dashed lines mark the 95% interval.")
-    st.pyplot(histogram_figure(run.boot_angles, run.ci, run.result.angle_cw_deg))
+    st.header("Angle distribution")
+    st.caption(
+        "Bootstrap angles (resampled fits) and/or posterior draws; dashed lines mark the 95% intervals."
+    )
+    boot_ci = None if run.boot_angles is None else ci95_from_angles(run.boot_angles)
+    st.pyplot(histogram_figure(run.boot_angles, boot_ci or run.ci, run.result.angle_cw_deg, run.bayes))
 
     st.header("Residual map")
     st.caption("Each inlier on the reference, colored by its distance to the fitted position.")
@@ -400,13 +491,18 @@ def _result_card(run: Run) -> None:
         "the uncertainty adds the bootstrap half-width and the spatial deviation."
     )
     cols = st.columns(5)
-    cols[0].metric("95% interval (deg)", f"{run.ci[0]:.3f} to {run.ci[1]:.3f}")
+    label = "95% credible interval (deg)" if run.boot_angles is None else "95% interval (deg)"
+    cols[0].metric(label, f"{run.ci[0]:.3f} to {run.ci[1]:.3f}")
     cols[1].metric("Uncertainty (deg)", f"+-{run.uncertainty:.3f}")
     cols[2].metric("Scale", f"{r.scale:.4f}")
     cols[3].metric("Inliers / matches", f"{r.inliers} / {r.matches}")
     cols[4].metric("Residual RMS (px)", f"{r.residual_rms_px:.2f}")
     for warning in run.warnings:
         st.warning(warning)
+    if run.bayes is not None:
+        st.caption("Interval methods side by side; the uncertainty uses the first row.")
+        st.table(comparison_rows(run))
+        st.caption(f"Sampler diagnostics: {diagnostics_text(run.bayes)}.")
     st.caption("Spatial consistency: the inliers are fitted per quadrant of the moving image.")
     st.table(
         [

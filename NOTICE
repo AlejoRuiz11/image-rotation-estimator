@@ -8,3 +8,11 @@ This software is distributed under the MIT License (see LICENSE). The MIT Licens
 requires that the copyright notice above and the permission notice be kept in all
 copies or substantial portions of the software, including modified versions and
 internal or derived tools. Removing or replacing the author's name is not permitted.
+
+Third-party data
+----------------
+The example script (scripts/public_example.py) downloads "Lincolnmemorial-usgsphoto.jpg",
+an aerial orthoimage by the U.S. Geological Survey (USGS), March 2005, from Wikimedia Commons:
+https://commons.wikimedia.org/wiki/File:Lincolnmemorial-usgsphoto.jpg
+License: Public domain (work of the U.S. federal government).
+The image is not distributed with this repository; it is downloaded on demand.

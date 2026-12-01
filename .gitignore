@@ -22,3 +22,6 @@ bench/
 Thumbs.db
 .vscode/
 .idea/
+
+# Local example data
+example/

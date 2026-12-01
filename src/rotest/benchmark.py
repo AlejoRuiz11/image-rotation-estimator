@@ -49,8 +49,10 @@ class Scenario:
     contamination: float  # fraction of the inliers shifted by up to OUTLIER_RADIUS_PX
 
 
-SCENARIOS = tuple(
-    Scenario(f"n{n}_c{round(c * 100)}", n, c) for n in (30, 100, 300) for c in (0.0, 0.2)
+# The first six keep their order (the seed depends on the index); new scenarios go at the end.
+SCENARIOS = (
+    *(Scenario(f"n{n}_c{round(c * 100)}", n, c) for n in (30, 100, 300) for c in (0.0, 0.2)),
+    Scenario("n100_c40", 100, 0.4),
 )
 QUICK_SCENARIOS = tuple(s for s in SCENARIOS if s.n_inliers == 100)
 
@@ -65,6 +67,10 @@ class Summary:
     mean_width_deg: float
     median_time_s: float
     failures: int  # replicas whose posterior failed its convergence check (counted as misses)
+    mean_abs_error_deg: float  # |point estimate - truth| over the replicas without failure
+    median_abs_error_deg: float
+    p95_abs_error_deg: float
+    wins: int | None  # replicas where this method beats the other one (None with one method)
 
 
 def make_case(scenario: Scenario, replicate: int, seed: int = 0) -> tuple[Result, float]:
@@ -124,9 +130,12 @@ def _summarise(
     widths: list[float],
     times: list[float],
     failures: int,
+    errors: list[float],
+    wins: int | None = None,
 ) -> Summary:
     r = len(hits)
     p = sum(hits) / r
+    nan = float("nan")
     return Summary(
         scenario=scenario,
         method=method,
@@ -136,7 +145,22 @@ def _summarise(
         mean_width_deg=float(np.mean(widths)) if widths else float("nan"),
         median_time_s=statistics.median(times),
         failures=failures,
+        mean_abs_error_deg=float(np.mean(errors)) if errors else nan,
+        median_abs_error_deg=float(np.median(errors)) if errors else nan,
+        p95_abs_error_deg=float(np.percentile(errors, 95)) if errors else nan,
+        wins=wins,
     )
+
+
+def _count_wins(errors: dict[str, list[float]]) -> dict[str, int | None]:
+    """Replicas where each method's error is strictly below the other's (failure = inf)."""
+    if len(errors) != 2:
+        return dict.fromkeys(errors)
+    (a, ea), (b, eb) = errors.items()
+    return {
+        a: sum(x < y for x, y in zip(ea, eb, strict=True)),
+        b: sum(y < x for x, y in zip(ea, eb, strict=True)),
+    }
 
 
 def run_benchmark(
@@ -163,6 +187,7 @@ def run_benchmark(
         widths: dict[str, list[float]] = {m: [] for m in methods}
         times: dict[str, list[float]] = {m: [] for m in methods}
         failures = dict.fromkeys(methods, 0)
+        errors: dict[str, list[float]] = {m: [] for m in methods}  # inf marks a failure
         for rep in range(replicates):
             result, truth = make_case(scenario, rep, seed)
             for method in methods:
@@ -170,24 +195,30 @@ def run_benchmark(
                 try:
                     if method == "bootstrap":
                         ci = angle_ci95(result, n_boot=n_boot, seed=seed + rep)
+                        point = result.angle_cw_deg
                     else:
-                        ci = fit_bayes(result, chains=chains, draws=draws, tune=draws,
-                                       seed=seed + rep).ci95
+                        fit = fit_bayes(result, chains=chains, draws=draws, tune=draws,
+                                        seed=seed + rep)
+                        ci, point = fit.ci95, fit.angle_median_deg
                 except BayesDiagnosticsError:
                     times[method].append(time.perf_counter() - start)
                     hits[method].append(False)
+                    errors[method].append(float("inf"))
                     failures[method] += 1
                     continue
                 times[method].append(time.perf_counter() - start)
-                hits[method].append(_covers(ci, result.angle_cw_deg, truth))
+                hits[method].append(_covers(ci, point, truth))
+                errors[method].append(abs(float(_wrap(truth - point))))
                 widths[method].append(ci[1] - ci[0])
             done += 1
             if progress:
                 progress("benchmark", done / total)
+        wins = _count_wins(errors)
         for method in methods:
+            ok = [e for e in errors[method] if np.isfinite(e)]
             summaries.append(
                 _summarise(scenario.name, method, hits[method], widths[method], times[method],
-                           failures[method])
+                           failures[method], ok, wins[method])
             )
     return summaries
 
@@ -197,8 +228,9 @@ def format_table(summaries: Sequence[Summary]) -> str:
     known = {s.name: s for s in SCENARIOS}
     lines = [
         ("| Scenario | Inliers | Outliers | Method | Coverage | +/-SE | Mean width (deg) "
-         "| Median time (s) | Failures |"),
-        "|---|---|---|---|---|---|---|---|---|",
+         "| Mean err (deg) | Median err (deg) | P95 err (deg) | Wins | Median time (s) "
+         "| Failures |"),
+        "|---|---|---|---|---|---|---|---|---|---|---|---|---|",
     ]
     for s in summaries:
         sc = known.get(s.scenario)
@@ -206,8 +238,9 @@ def format_table(summaries: Sequence[Summary]) -> str:
         outliers = f"{sc.contamination:.0%}" if sc else "?"
         lines.append(
             f"| {s.scenario} | {inliers} | {outliers} | {s.method} | {s.coverage:.3f} "
-            f"| {s.coverage_se:.3f} | {s.mean_width_deg:.4f} | {s.median_time_s:.2f} "
-            f"| {s.failures} |"
+            f"| {s.coverage_se:.3f} | {s.mean_width_deg:.4f} | {s.mean_abs_error_deg:.4f} "
+            f"| {s.median_abs_error_deg:.4f} | {s.p95_abs_error_deg:.4f} "
+            f"| {'-' if s.wins is None else s.wins} | {s.median_time_s:.2f} | {s.failures} |"
         )
     return "\n".join(lines)
 
@@ -222,8 +255,8 @@ def _version(package: str) -> str:
 def _coverage_figure(summaries: Sequence[Summary]) -> Figure:
     scenarios = list(dict.fromkeys(s.scenario for s in summaries))
     methods = list(dict.fromkeys(s.method for s in summaries))
-    fig = Figure(figsize=(11, 4.5))
-    cov_ax, width_ax = fig.subplots(1, 2)
+    fig = Figure(figsize=(16, 4.5))
+    cov_ax, width_ax, err_ax = fig.subplots(1, 3)
     bar = 0.8 / len(methods)
     for k, method in enumerate(methods):
         rows = {s.scenario: s for s in summaries if s.method == method}
@@ -237,12 +270,17 @@ def _coverage_figure(summaries: Sequence[Summary]) -> Figure:
             label=method,
         )
         width_ax.bar(x, [rows[sc].mean_width_deg for sc in scenarios], width=bar, label=method)
+        err_ax.bar(x, [rows[sc].mean_abs_error_deg for sc in scenarios], width=bar, label=method)
+        err_ax.plot(x, [rows[sc].p95_abs_error_deg for sc in scenarios], "k_", markersize=8)
     cov_ax.axhline(NOMINAL, color="gray", linestyle="--", label="nominal 0.95")
     cov_ax.set_ylabel("Coverage (bars: ±1.96 SE)")
     cov_ax.set_ylim(0, 1.05)
     width_ax.set_ylabel("Mean interval width (deg)")
     width_ax.set_yscale("log")
-    for ax in (cov_ax, width_ax):
+    err_ax.set_ylabel("Absolute angle error (deg)")
+    err_ax.set_title("bar: mean, marker: p95", fontsize=9)
+    err_ax.set_yscale("log")
+    for ax in (cov_ax, width_ax, err_ax):
         ax.set_xticks(range(len(scenarios)), scenarios, rotation=45, ha="right")
         ax.legend()
     fig.tight_layout()

@@ -18,6 +18,7 @@ from rotest.bayes import (
     BayesUnavailableError,
     bayes_available,
     fit_bayes,
+    point_result,
 )
 from rotest.io import DEFAULT_WORK_SIZE, prepare
 from rotest.register import RegistrationError, default_threads, register, set_threads
@@ -82,8 +83,10 @@ def build_parser() -> argparse.ArgumentParser:
         choices=("bootstrap", "bayes", "both"),
         default="bootstrap",
         help=(
-            "interval method: bootstrap, bayes (needs the optional 'bayes' extra) or both; "
-            "with both the main interval is the bootstrap one (default: %(default)s)"
+            "interval and estimate method: bootstrap (least squares + bootstrap), bayes "
+            "(posterior median and credible interval; needs the optional 'bayes' extra) or "
+            "both (least squares + bootstrap as the main result, Bayesian alongside) "
+            "(default: %(default)s)"
         ),
     )
     cmp.add_argument("--out", default="results", help="output directory (default: %(default)s)")
@@ -207,7 +210,14 @@ def main(argv: Sequence[str] | None = None) -> int:
         reference = prepare(args.reference, args.mask_reference, args.work_size)
         result = register(moving, reference)
         boot_ci = angle_ci95(result) if args.method != "bayes" else None
-        bayes = fit_bayes(result) if args.method != "bootstrap" else None
+        bayes = (
+            fit_bayes(result, reference_scale_factor=reference.scale_factor)
+            if args.method != "bootstrap"
+            else None
+        )
+        if args.method == "bayes":
+            assert bayes is not None
+            result = point_result(result, bayes)
         spatial = spatial_check(result)
         warnings = write_report(args.out, moving, reference, result, boot_ci, spatial, bayes)
     except RegistrationError as exc:

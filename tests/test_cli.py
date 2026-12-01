@@ -10,8 +10,10 @@ import cv2
 import numpy as np
 import pytest
 
-from rotest.bayes import INSTALL_HINT
+from rotest.bayes import INSTALL_HINT, BayesFit
 from rotest.cli import main
+from rotest.geometry import to_matrix
+from rotest.register import Result
 
 
 def _textured(seed: int = 3, size: int = 600) -> np.ndarray:
@@ -98,10 +100,12 @@ def test_compare_output_format_and_json_keys(
     assert set(data) == {
         "schema_version", "angle_cw_deg", "angle_ci95", "scale", "translation_px",
         "inliers", "matches", "residual_rms_px", "warnings",
-        "angle_uncertainty_deg", "spatial_check", "interval_method", "bayes",
+        "angle_uncertainty_deg", "spatial_check", "interval_method", "point_estimate_method",
+        "bayes",
     }
     assert data["schema_version"] == 3
     assert data["interval_method"] == "bootstrap"
+    assert data["point_estimate_method"] == "least_squares"
     assert data["bayes"] is None
 
 
@@ -222,6 +226,8 @@ def test_help_shows_method_default(capsys: pytest.CaptureFixture[str]) -> None:
         main(["compare", "--help"])
     out = " ".join(capsys.readouterr().out.split())
     assert "--method" in out and "default: bootstrap" in out
+    assert "posterior median and credible interval" in out
+    assert "least squares + bootstrap as the main result" in out
 
 
 @pytest.mark.bayes
@@ -244,6 +250,7 @@ def test_method_both_prints_bayes_line_and_json(
     assert lines[-1] == f"outputs written to {out}"
     data = json.loads((out / "results.json").read_text(encoding="utf-8"))
     assert data["interval_method"] == "bootstrap"
+    assert data["point_estimate_method"] == "least_squares"
     lo, hi = data["bayes"]["ci95"]
     assert lo <= 10.0 <= hi  # the synthetic pair is rotated 10 deg clockwise
 
@@ -257,7 +264,74 @@ def test_method_bayes_only(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -
     assert "(bayes " in lines[1]
     data = json.loads((out / "results.json").read_text(encoding="utf-8"))
     assert data["interval_method"] == "bayes"
-    assert data["bayes"] is not None
+    assert data["point_estimate_method"] == "bayes"
+    lo, hi = data["angle_ci95"]
+    assert lo <= data["angle_cw_deg"] <= hi
+    assert data["angle_cw_deg"] == data["bayes"]["angle_median_deg"]
+    assert data["scale"] == data["bayes"]["scale_median"]
+    assert data["translation_px"] == data["bayes"]["translation_px_median"]
+
+
+def _fake_fit(result: Result, reference_scale_factor: float = 1.0, **_: object) -> BayesFit:
+    """Posterior stand-in (no PyMC) whose medians differ visibly from the least-squares values."""
+    return BayesFit(
+        angles=np.array([9.9, 10.0, 10.1]),
+        angle_median_deg=result.angle_cw_deg + 0.5,
+        angle_mean_deg=result.angle_cw_deg + 0.5,
+        ci95=(result.angle_cw_deg, result.angle_cw_deg + 1.0),
+        nu=10.0,
+        sigma_px=1.0,
+        r_hat_max=1.001,
+        ess_bulk_min=2000.0,
+        ess_tail_min=2000.0,
+        divergences=0,
+        chains=4,
+        draws=1000,
+        tune=1000,
+        scale_median=result.scale + 0.01,
+        scale_ci95=(result.scale, result.scale + 0.02),
+        translation_px_median=(1.5, -2.5),
+        translation_px_ci95=((1.0, 2.0), (-3.0, -2.0)),
+        matrix_work=to_matrix(result.angle_cw_deg + 0.5, result.scale + 0.01, 1.5, -2.5),
+    )
+
+
+def test_method_bayes_reports_posterior_medians(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    mov, ref = _write_pair(tmp_path)
+    ls_out, bayes_out = tmp_path / "ls", tmp_path / "bayes"
+    assert main(["compare", str(mov), str(ref), "--out", str(ls_out)]) == 0
+    capsys.readouterr()
+    ls = json.loads((ls_out / "results.json").read_text(encoding="utf-8"))
+    monkeypatch.setattr("rotest.cli.bayes_available", lambda: True)
+    monkeypatch.setattr("rotest.cli.fit_bayes", _fake_fit)
+    assert main(["compare", str(mov), str(ref), "--method", "bayes", "--out", str(bayes_out)]) == 0
+    lines = capsys.readouterr().out.splitlines()
+    data = json.loads((bayes_out / "results.json").read_text(encoding="utf-8"))
+    assert data["point_estimate_method"] == "bayes"
+    assert data["angle_cw_deg"] == pytest.approx(ls["angle_cw_deg"] + 0.5)
+    assert data["scale"] == pytest.approx(ls["scale"] + 0.01)
+    assert data["translation_px"] == [1.5, -2.5]
+    assert lines[0].startswith(f"angle: {data['angle_cw_deg']:.3f} deg clockwise")
+    assert f"scale: {data['scale']:.4f}" in lines[0]
+
+
+def test_method_both_keeps_least_squares_main(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    mov, ref = _write_pair(tmp_path)
+    ls_out, both_out = tmp_path / "ls", tmp_path / "both"
+    assert main(["compare", str(mov), str(ref), "--out", str(ls_out)]) == 0
+    monkeypatch.setattr("rotest.cli.bayes_available", lambda: True)
+    monkeypatch.setattr("rotest.cli.fit_bayes", _fake_fit)
+    assert main(["compare", str(mov), str(ref), "--method", "both", "--out", str(both_out)]) == 0
+    ls = json.loads((ls_out / "results.json").read_text(encoding="utf-8"))
+    data = json.loads((both_out / "results.json").read_text(encoding="utf-8"))
+    assert data["point_estimate_method"] == "least_squares"
+    for key in ("angle_cw_deg", "scale", "translation_px", "angle_ci95"):
+        assert data[key] == ls[key]
+    assert data["bayes"]["angle_median_deg"] == pytest.approx(ls["angle_cw_deg"] + 0.5)
 
 
 def _fast_benchmark(monkeypatch: pytest.MonkeyPatch) -> None:

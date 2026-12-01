@@ -64,7 +64,7 @@ def test_all_outputs_and_schema(tmp_path: Path) -> None:
     assert list(data) == [
         "schema_version", "angle_cw_deg", "angle_ci95", "scale", "translation_px", "inliers",
         "matches", "residual_rms_px", "warnings", "angle_uncertainty_deg", "spatial_check",
-        "interval_method", "bayes",
+        "interval_method", "point_estimate_method", "bayes",
     ]
     assert data.pop("angle_uncertainty_deg") == pytest.approx(0.094)
     assert data == {
@@ -91,6 +91,7 @@ def test_all_outputs_and_schema(tmp_path: Path) -> None:
             ],
         },
         "interval_method": "bootstrap",
+        "point_estimate_method": "least_squares",
         "bayes": None,
     }
     summary = (out / "summary.md").read_text(encoding="utf-8")
@@ -214,13 +215,26 @@ def test_bootstrap_and_bayes(tmp_path: Path) -> None:
     assert data["interval_method"] == "bootstrap"
     assert data["angle_ci95"] == [6.12, 6.30]
     assert data["bayes"]["ci95"] == [6.0, 6.4]
-    assert set(data["bayes"]) == {
-        "angle_median_deg", "angle_mean_deg", "ci95", "nu", "sigma_px", "r_hat_max",
+    assert data["point_estimate_method"] == "least_squares"
+    assert list(data["bayes"]) == [
+        "angle_median_deg", "angle_mean_deg", "ci95", "scale_median", "scale_ci95",
+        "translation_px_median", "translation_px_ci95", "nu", "sigma_px", "r_hat_max",
         "ess_bulk_min", "ess_tail_min", "divergences", "chains", "draws", "tune",
-    }
+    ]
+    assert data["bayes"]["scale_median"] == 1.02
+    assert data["bayes"]["scale_ci95"] == [1.01, 1.03]
+    assert data["bayes"]["translation_px_median"] == [5.0, -3.0]
+    assert data["bayes"]["translation_px_ci95"] == [[4.5, 5.5], [-3.5, -2.5]]
     assert "- Interval method: bootstrap" in summary
+    assert "- Point estimate: least squares" in summary
     assert "## Uncertainty: bootstrap vs Bayesian" in summary
-    assert "| Bootstrap | 6.210 | [6.120, 6.300] | 0.090 |" in summary
+    assert "| Method | Angle (deg) | 95% interval (deg) | Half-width (deg) |" in summary
+    assert "| Least squares + bootstrap | 6.210 | [6.120, 6.300] | 0.090 |" in summary
+    assert "| Parameter | Least squares | Posterior median | 95% credible interval |" in summary
+    assert "| Angle (deg) | 6.210 | 6.200 | [6.000, 6.400] |" in summary
+    assert "| Scale | 1.0040 | 1.0200 | [1.0100, 1.0300] |" in summary
+    assert "| Translation x (px) | 12.50 | 5.00 | [4.50, 5.50] |" in summary
+    assert "| Translation y (px) | -3.10 | -3.00 | [-3.50, -2.50] |" in summary
     assert "| Bayesian (posterior median) | 6.200 | [6.000, 6.400] | 0.200 |" in summary
 
 
@@ -230,14 +244,71 @@ def test_bayes_only(tmp_path: Path) -> None:
     assert data["interval_method"] == "bayes"
     assert data["angle_ci95"] == [6.0, 6.4]
     assert data["angle_uncertainty_deg"] == pytest.approx(0.2 + 0.004)
+    assert data["point_estimate_method"] == "bayes"
     assert "- Interval method: bayes" in summary
+    assert "- Point estimate: Bayesian posterior median" in summary
     assert "[6.000, 6.400]" in summary
-    assert "| Bootstrap |" not in summary
+    assert "| Least squares + bootstrap |" not in summary
+    assert "| Angle (deg) | n/a | 6.200 | [6.000, 6.400] |" in summary
+    assert "| Scale | n/a | 1.0200 | [1.0100, 1.0300] |" in summary
+    assert "| Translation x (px) | n/a | 5.00 | [4.50, 5.50] |" in summary
+    assert "posterior medians" in summary
 
 
 def test_no_interval_raises(tmp_path: Path) -> None:
     with pytest.raises(ValueError):
         write_report(tmp_path, _prepared(1), _prepared(2), _result(), None, _spatial())
+
+
+# Reference summary produced by the code before the posterior-estimate tables were added.
+_SUMMARY_WITHOUT_POSTERIOR = """\
+# Registration summary
+
+## Result
+
+- Angle (clockwise, deg): 6.210
+- 95% interval (deg): [6.120, 6.300]
+- Interval method: bootstrap
+- Scale: 1.0040
+- Translation (px, original reference): [12.50, -3.10]
+- Inliers / matches: 612 / 905
+- Residual RMS (working px): 1.80
+
+## Spatial consistency
+
+The inliers are split into four quadrants of the moving image and each is fitted
+separately; disagreement beyond each quadrant's own noise suggests systematic error.
+
+| Region | Inliers | Angle (deg) | 95% interval (deg) | Scale |
+|---|---:|---:|---|---:|
+| top_left | 150 | 6.200 | [6.100, 6.300] | 1.0040 |
+| top_right | 150 | 6.210 | [6.110, 6.310] | 1.0040 |
+| bottom_left | 150 | 6.220 | [6.120, 6.320] | 1.0040 |
+| bottom_right | 150 | 6.230 | [6.130, 6.330] | 1.0040 |
+
+- Spatial deviation beyond noise (deg): 0.004
+- Total angle uncertainty (deg): +-0.094 (bootstrap half-width + spatial deviation)
+
+## Warnings
+
+None.
+
+## Assumptions
+
+- Both images are top-down views related by a similarity (rotation, uniform scale, shift).
+- The angle is the clockwise rotation, as seen on screen, applied to the moving image to
+  align it with the reference. With a north-up reference it is the heading of the moving
+  image's up direction.
+- The interval is a bootstrap over inliers; it covers matching noise, not systematic
+  error. The spatial check estimates systematic error from disagreement between image
+  quadrants; the total uncertainty adds both.
+- overlay.png and checkerboard.png are grayscale at the reference working resolution.
+"""
+
+
+def test_summary_without_posterior_is_unchanged(tmp_path: Path) -> None:
+    write_report(tmp_path, _prepared(1), _prepared(2), _result(), (6.12, 6.30), _spatial())
+    assert _read(tmp_path)[1] == _SUMMARY_WITHOUT_POSTERIOR
 
 
 def test_summary_without_bayes_has_no_comparison(tmp_path: Path) -> None:

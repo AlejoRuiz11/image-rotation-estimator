@@ -108,23 +108,44 @@ def _spatial_lines(
     return lines
 
 
+def _parameter_lines(result: Result, has_ls: bool, bayes: BayesFit) -> list[str]:
+    """Least squares vs posterior median for each parameter, with the credible interval."""
+    tx, ty = result.translation_px
+    (txl, txh), (tyl, tyh) = bayes.translation_px_ci95
+    btx, bty = bayes.translation_px_median
+    rows = [
+        ("Angle (deg)", result.angle_cw_deg, bayes.angle_median_deg, bayes.ci95, 3),
+        ("Scale", result.scale, bayes.scale_median, bayes.scale_ci95, 4),
+        ("Translation x (px)", tx, btx, (txl, txh), 2),
+        ("Translation y (px)", ty, bty, (tyl, tyh), 2),
+    ]
+    lines = [
+        "| Parameter | Least squares | Posterior median | 95% credible interval |",
+        "|---|---:|---:|---|",
+    ]
+    for name, ls, med, (lo, hi), d in rows:
+        ls_text = _fmt(ls if has_ls else None, d)
+        lines.append(f"| {name} | {ls_text} | {med:.{d}f} | [{lo:.{d}f}, {hi:.{d}f}] |")
+    return lines
+
+
 def _comparison_lines(
     result: Result, boot_ci: tuple[float, float] | None, bayes: BayesFit
 ) -> list[str]:
     lines = [
         "## Uncertainty: bootstrap vs Bayesian",
         "",
-        "| Method | Center (deg) | 95% interval (deg) | Half-width (deg) |",
+        "| Method | Angle (deg) | 95% interval (deg) | Half-width (deg) |",
         "|---|---:|---|---:|",
     ]
     rows = []
     if boot_ci is not None:
-        rows.append(("Bootstrap", result.angle_cw_deg, boot_ci))
+        rows.append(("Least squares + bootstrap", result.angle_cw_deg, boot_ci))
     rows.append(("Bayesian (posterior median)", bayes.angle_median_deg, bayes.ci95))
     for name, center, (lo, hi) in rows:
         lines.append(f"| {name} | {center:.3f} | [{lo:.3f}, {hi:.3f}] | {(hi - lo) / 2:.3f} |")
+    lines += ["", *_parameter_lines(result, boot_ci is not None, bayes), ""]
     lines += [
-        "",
         (
             f"- Diagnostics: R-hat {bayes.r_hat_max:.3f}, "
             f"ESS bulk/tail {bayes.ess_bulk_min:.0f}/{bayes.ess_tail_min:.0f}, "
@@ -135,6 +156,11 @@ def _comparison_lines(
     return lines
 
 
+def _point_line(point_method: str) -> str:
+    kind = "Bayesian posterior median" if point_method == "bayes" else "least squares"
+    return f"- Point estimate: {kind}"
+
+
 def _summary(
     result: Result,
     ci: tuple[float, float],
@@ -143,6 +169,7 @@ def _summary(
     spatial: SpatialCheck,
     warnings: list[str],
     bayes: BayesFit | None,
+    point_method: str,
 ) -> str:
     tx, ty = result.translation_px
     lines = [
@@ -153,6 +180,7 @@ def _summary(
         f"- Angle (clockwise, deg): {result.angle_cw_deg:.3f}",
         f"- 95% interval (deg): [{ci[0]:.3f}, {ci[1]:.3f}]",
         f"- Interval method: {method}",
+        *([] if bayes is None else [_point_line(point_method)]),
         f"- Scale: {result.scale:.4f}",
         f"- Translation (px, original reference): [{tx:.2f}, {ty:.2f}]",
         f"- Inliers / matches: {result.inliers} / {result.matches}",
@@ -180,7 +208,8 @@ def _summary(
     if bayes is not None:
         lines += [
             "- The Bayesian interval comes from a linear model with Student-t noise and weak priors,",
-            "  sampled with NUTS; it covers matching noise, not systematic error.",
+            "  sampled with NUTS; it covers matching noise, not systematic error. With",
+            "  --method bayes the reported values are posterior medians.",
         ]
     lines.append("")
     return "\n".join(lines)
@@ -191,6 +220,10 @@ def _bayes_block(bayes: BayesFit) -> dict[str, object]:
         "angle_median_deg": bayes.angle_median_deg,
         "angle_mean_deg": bayes.angle_mean_deg,
         "ci95": [bayes.ci95[0], bayes.ci95[1]],
+        "scale_median": bayes.scale_median,
+        "scale_ci95": [bayes.scale_ci95[0], bayes.scale_ci95[1]],
+        "translation_px_median": list(bayes.translation_px_median),
+        "translation_px_ci95": [list(c) for c in bayes.translation_px_ci95],
         "nu": bayes.nu,
         "sigma_px": bayes.sigma_px,
         "r_hat_max": bayes.r_hat_max,
@@ -214,7 +247,8 @@ def write_report(
 ) -> list[str]:
     """Write all outputs into `out_dir` (created if missing); return the warnings.
 
-    The main interval is the bootstrap one if given, else the Bayesian credible interval.
+    The main interval is the bootstrap one if given, else the Bayesian credible interval. In the
+    latter case the caller passes `result` already replaced by the posterior medians.
     """
     if angle_ci95 is None and bayes is None:
         raise ValueError("write_report needs a bootstrap interval, a Bayesian fit, or both")
@@ -223,6 +257,7 @@ def write_report(
     else:
         assert bayes is not None
         method, main_ci = "bayes", bayes.ci95
+    point_method = "least_squares" if angle_ci95 is not None else "bayes"
     out = Path(out_dir)
     out.mkdir(parents=True, exist_ok=True)
     warnings = quality_warnings(result, spatial, bayes)
@@ -252,6 +287,7 @@ def write_report(
             ],
         },
         "interval_method": method,
+        "point_estimate_method": point_method,
         "bayes": None if bayes is None else _bayes_block(bayes),
     }
     (out / "results.json").write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
@@ -265,5 +301,8 @@ def write_report(
         if not cv2.imwrite(str(out / name), img):
             raise OSError(f"could not write {out / name}")
 
-    (out / "summary.md").write_text(_summary(result, main_ci, method, angle_ci95, spatial, warnings, bayes), encoding="utf-8")
+    (out / "summary.md").write_text(
+        _summary(result, main_ci, method, angle_ci95, spatial, warnings, bayes, point_method),
+        encoding="utf-8",
+    )
     return warnings

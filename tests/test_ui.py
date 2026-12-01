@@ -30,6 +30,7 @@ from rotest.ui import (
     histogram_figure,
     methods_available,
     overall_fraction,
+    point_estimate_text,
     read_outputs,
     residual_figure,
     run_pipeline,
@@ -37,6 +38,7 @@ from rotest.ui import (
     shrink_view,
     sign_test,
     split_view,
+    uncertainty_caption,
 )
 from rotest.uncertainty import ci95_from_angles
 
@@ -218,7 +220,7 @@ def test_run_pipeline_default_is_bootstrap_only(tmp_path: Path) -> None:
     run = run_pipeline(mov, ref, None, work_size=512)
     assert run.method == "bootstrap" and run.bayes is None and run.boot_angles is not None
     assert run.ci == ci95_from_angles(run.boot_angles)
-    assert [r["Method"] for r in comparison_rows(run)] == ["Bootstrap (estimate)"]
+    assert [r["Method"] for r in comparison_rows(run)] == ["Least squares + bootstrap"]
     with pytest.raises(ValueError, match="unknown method"):
         run_pipeline(mov, ref, None, work_size=512, method="nope")
 
@@ -229,17 +231,46 @@ def test_comparison_rows_and_overlaid_histogram_by_hand(tmp_path: Path) -> None:
     fit = _fit(np.random.default_rng(0).normal(10.02, 0.05, 200))
     both = replace(run, method="both", bayes=fit)
     rows = comparison_rows(both)
-    assert [r["Method"] for r in rows] == ["Bootstrap (estimate)", "Bayesian (posterior median)"]
+    assert [r["Method"] for r in rows] == ["Least squares + bootstrap", "Bayesian (posterior median)"]
     assert rows[1]["Angle (deg)"] == "10.020"
     assert rows[1]["95% interval (deg)"] == "9.900 to 10.140"
     assert rows[1]["Half-width (deg)"] == "0.1200"
+    assert rows[1]["Scale"] == "1.0000 [0.9900, 1.0100]"
+    assert rows[1]["Translation (px)"] == "2.0, -1.0 [1.5 to 2.5, -1.5 to -0.5]"
+    tx, ty = run.result.translation_px
+    assert rows[0]["Scale"] == f"{run.result.scale:.4f}"
+    assert rows[0]["Translation (px)"] == f"{tx:.1f}, {ty:.1f}"
+    assert point_estimate_text(both) == "Point estimate: least squares"
+    assert "bootstrap half-width" in uncertainty_caption(both)
     only = replace(run, method="bayes", bayes=fit, boot_angles=None, ci=fit.ci95)
     assert [r["Method"] for r in comparison_rows(only)] == ["Bayesian (posterior median)"]
+    assert point_estimate_text(only) == "Point estimate: Bayesian posterior median"
+    assert "credible half-width" in uncertainty_caption(only)
     assert "R-hat 1.002" in diagnostics_text(fit) and "ESS 600" in diagnostics_text(fit)
     fig = histogram_figure(run.boot_angles, run.ci, run.result.angle_cw_deg, fit)
     labels = fig.axes[0].get_legend_handles_labels()[1]
     assert "bootstrap" in labels and "posterior" in labels
     assert histogram_figure(None, fit.ci95, 10.02, fit).axes
+
+
+def test_run_pipeline_uses_posterior_median_only_with_bayes(tmp_path: Path, monkeypatch) -> None:
+    mov, ref = _pair(tmp_path)
+    seen: dict[str, float] = {}
+
+    def fake_fit(result, progress=None, reference_scale_factor=1.0):
+        seen["factor"] = reference_scale_factor
+        return _fit(np.random.default_rng(0).normal(10.02, 0.05, 200))
+
+    monkeypatch.setattr("rotest.ui.fit_bayes", fake_fit)
+    only = run_pipeline(mov, ref, None, work_size=250, method="bayes")
+    assert only.result.angle_cw_deg == 10.02
+    assert only.result.scale == 1.0
+    assert only.result.translation_px == (2.0, -1.0)
+    assert only.boot_angles is None and only.ci == (9.9, 10.14)
+    assert seen["factor"] == pytest.approx(0.5)
+    both = run_pipeline(mov, ref, None, work_size=250, method="both")
+    assert both.result.angle_cw_deg != 10.02
+    assert both.bayes is not None and both.boot_angles is not None
 
 
 @pytest.mark.bayes

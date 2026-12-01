@@ -200,7 +200,11 @@ def _summary(
         "- The angle is the clockwise rotation, as seen on screen, applied to the moving image to",
         "  align it with the reference. With a north-up reference it is the heading of the moving",
         "  image's up direction.",
-        "- The interval is a bootstrap over inliers; it covers matching noise, not systematic",
+        (
+            "- The interval is a bootstrap over inliers; it covers matching noise, not systematic"
+            if boot_ci is not None
+            else "- The interval is a posterior credible interval; it covers matching noise, not systematic"
+        ),
         "  error. The spatial check estimates systematic error from disagreement between image",
         "  quadrants; the total uncertainty adds both.",
         "- overlay.png and checkerboard.png are grayscale at the reference working resolution.",

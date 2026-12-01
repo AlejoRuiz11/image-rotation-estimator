@@ -253,6 +253,8 @@ def test_bayes_only(tmp_path: Path) -> None:
     assert "| Scale | n/a | 1.0200 | [1.0100, 1.0300] |" in summary
     assert "| Translation x (px) | n/a | 5.00 | [4.50, 5.50] |" in summary
     assert "posterior medians" in summary
+    assert "The interval is a bootstrap over inliers" not in summary
+    assert "The interval is a posterior credible interval" in summary
 
 
 def test_no_interval_raises(tmp_path: Path) -> None:

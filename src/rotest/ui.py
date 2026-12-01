@@ -21,7 +21,7 @@ from matplotlib.figure import Figure
 from numpy.typing import NDArray
 
 import rotest
-from rotest.bayes import INSTALL_HINT, BayesFit, bayes_available, fit_bayes
+from rotest.bayes import INSTALL_HINT, BayesFit, bayes_available, fit_bayes, point_result
 from rotest.geometry import normalize_angle
 from rotest.io import DEFAULT_WORK_SIZE, Prepared, prepare
 from rotest.register import (
@@ -139,7 +139,14 @@ def run_pipeline(
     result = register(moving, reference, progress=progress)
     boot_angles = bootstrap_angles(result, progress=progress) if method != "bayes" else None
     boot_ci = None if boot_angles is None else ci95_from_angles(boot_angles)
-    bayes = fit_bayes(result, progress=progress) if method != "bootstrap" else None
+    bayes = None
+    if method != "bootstrap":
+        bayes = fit_bayes(
+            result, progress=progress, reference_scale_factor=reference.scale_factor
+        )
+    if method == "bayes":
+        assert bayes is not None
+        result = point_result(result, bayes)  # the posterior median becomes the reported value
     spatial = spatial_check(result, progress=progress)
     if boot_ci is not None:
         ci = boot_ci
@@ -158,30 +165,61 @@ def run_pipeline(
     )
 
 
+def _translation_text(tx: float, ty: float) -> str:
+    return f"{tx:.1f}, {ty:.1f}"
+
+
 def comparison_rows(run: Run) -> list[dict[str, str]]:
-    """Rows of the side-by-side table: one per interval method that ran."""
+    """Rows of the side-by-side table: one per estimator that ran."""
     rows: list[dict[str, str]] = []
     if run.boot_angles is not None:
         low, high = ci95_from_angles(run.boot_angles)
+        tx, ty = run.result.translation_px
         rows.append(
             {
-                "Method": "Bootstrap (estimate)",
+                "Method": "Least squares + bootstrap",
                 "Angle (deg)": f"{run.result.angle_cw_deg:.3f}",
                 "95% interval (deg)": f"{low:.3f} to {high:.3f}",
                 "Half-width (deg)": f"{(high - low) / 2:.4f}",
+                "Scale": f"{run.result.scale:.4f}",
+                "Translation (px)": _translation_text(tx, ty),
             }
         )
     if run.bayes is not None:
-        low, high = run.bayes.ci95
+        fit = run.bayes
+        low, high = fit.ci95
+        s_lo, s_hi = fit.scale_ci95
+        (xl, xh), (yl, yh) = fit.translation_px_ci95
+        tx, ty = fit.translation_px_median
         rows.append(
             {
                 "Method": "Bayesian (posterior median)",
-                "Angle (deg)": f"{run.bayes.angle_median_deg:.3f}",
+                "Angle (deg)": f"{fit.angle_median_deg:.3f}",
                 "95% interval (deg)": f"{low:.3f} to {high:.3f}",
                 "Half-width (deg)": f"{(high - low) / 2:.4f}",
+                "Scale": f"{fit.scale_median:.4f} [{s_lo:.4f}, {s_hi:.4f}]",
+                "Translation (px)": (
+                    f"{_translation_text(tx, ty)} "
+                    f"[{xl:.1f} to {xh:.1f}, {yl:.1f} to {yh:.1f}]"
+                ),
             }
         )
     return rows
+
+
+def point_estimate_text(run: Run) -> str:
+    """Which estimator produced the headline numbers."""
+    kind = "Bayesian posterior median" if run.method == "bayes" else "least squares"
+    return f"Point estimate: {kind}"
+
+
+def uncertainty_caption(run: Run) -> str:
+    """Name the half-width that the total uncertainty adds to the spatial deviation."""
+    kind = "credible" if run.boot_angles is None else "bootstrap"
+    return (
+        "Clockwise rotation, as seen on screen, that aligns the moving image with the reference; "
+        f"the uncertainty adds the {kind} half-width and the spatial deviation."
+    )
 
 
 def diagnostics_text(fit: BayesFit) -> str:
@@ -486,10 +524,8 @@ def _result_card(run: Run) -> None:
     """Main card: angle, interval, uncertainty, quality numbers, warnings, region table."""
     r = run.result
     st.header(f"Angle: {r.angle_cw_deg:.3f} deg clockwise")
-    st.caption(
-        "Clockwise rotation, as seen on screen, that aligns the moving image with the reference; "
-        "the uncertainty adds the bootstrap half-width and the spatial deviation."
-    )
+    st.caption(uncertainty_caption(run))
+    st.caption(point_estimate_text(run))
     cols = st.columns(5)
     label = "95% credible interval (deg)" if run.boot_angles is None else "95% interval (deg)"
     cols[0].metric(label, f"{run.ci[0]:.3f} to {run.ci[1]:.3f}")
@@ -500,7 +536,7 @@ def _result_card(run: Run) -> None:
     for warning in run.warnings:
         st.warning(warning)
     if run.bayes is not None:
-        st.caption("Interval methods side by side; the uncertainty uses the first row.")
+        st.caption("Estimators side by side; the uncertainty uses the first row.")
         st.table(comparison_rows(run))
         st.caption(f"Sampler diagnostics: {diagnostics_text(run.bayes)}.")
     st.caption("Spatial consistency: the inliers are fitted per quadrant of the moving image.")

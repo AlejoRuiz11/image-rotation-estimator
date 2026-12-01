@@ -10,6 +10,7 @@ import cv2
 import numpy as np
 import pytest
 
+from rotest.bayes import INSTALL_HINT
 from rotest.cli import main
 
 
@@ -190,3 +191,70 @@ def test_ui_launches_streamlit_with_forced_flags(monkeypatch: pytest.MonkeyPatch
     ):
         i = flags.index(pair[0])
         assert flags[i : i + 2] == pair
+
+
+@pytest.mark.parametrize("method", ["bayes", "both"])
+def test_bayes_method_without_extra_fails_cleanly(
+    method: str,
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr("rotest.cli.bayes_available", lambda: False)
+    mov, ref = _write_pair(tmp_path)
+    out = tmp_path / "out"
+    code = main(["compare", str(mov), str(ref), "--method", method, "--out", str(out)])
+    assert code == 1
+    err = capsys.readouterr().err
+    assert err == f"error: --method {method} needs the optional 'bayes' extra; {INSTALL_HINT}\n"
+    assert not out.exists()
+
+
+def test_unknown_method_exits_2(tmp_path: Path) -> None:
+    mov, ref = _write_pair(tmp_path)
+    with pytest.raises(SystemExit) as exc:
+        main(["compare", str(mov), str(ref), "--method", "nope"])
+    assert exc.value.code == 2
+
+
+def test_help_shows_method_default(capsys: pytest.CaptureFixture[str]) -> None:
+    with pytest.raises(SystemExit):
+        main(["compare", "--help"])
+    out = " ".join(capsys.readouterr().out.split())
+    assert "--method" in out and "default: bootstrap" in out
+
+
+@pytest.mark.bayes
+def test_method_both_prints_bayes_line_and_json(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    mov, ref = _write_pair(tmp_path)
+    out = tmp_path / "out"
+    assert main(["compare", str(mov), str(ref), "--method", "both", "--out", str(out)]) == 0
+    lines = capsys.readouterr().out.splitlines()
+    num = r"-?\d+\.\d+"
+    assert re.fullmatch(
+        rf"angle uncertainty: \+-{num} deg \(bootstrap {num} \+ spatial ({num}|n/a)\)", lines[1]
+    )
+    assert re.fullmatch(
+        rf"bayes: median {num} deg, 95% credible interval {num} to {num} "
+        r"\(r_hat \d+\.\d+, ess \d+, divergences \d+\)",
+        lines[2],
+    )
+    assert lines[-1] == f"outputs written to {out}"
+    data = json.loads((out / "results.json").read_text(encoding="utf-8"))
+    assert data["interval_method"] == "bootstrap"
+    lo, hi = data["bayes"]["ci95"]
+    assert lo <= 10.0 <= hi  # the synthetic pair is rotated 10 deg clockwise
+
+
+@pytest.mark.bayes
+def test_method_bayes_only(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    mov, ref = _write_pair(tmp_path)
+    out = tmp_path / "out"
+    assert main(["compare", str(mov), str(ref), "--method", "bayes", "--out", str(out)]) == 0
+    lines = capsys.readouterr().out.splitlines()
+    assert "(bayes " in lines[1]
+    data = json.loads((out / "results.json").read_text(encoding="utf-8"))
+    assert data["interval_method"] == "bayes"
+    assert data["bayes"] is not None

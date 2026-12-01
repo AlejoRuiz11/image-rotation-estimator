@@ -12,6 +12,13 @@ from collections.abc import Sequence
 from pathlib import Path
 
 import rotest
+from rotest.bayes import (
+    INSTALL_HINT,
+    BayesDiagnosticsError,
+    BayesUnavailableError,
+    bayes_available,
+    fit_bayes,
+)
 from rotest.io import DEFAULT_WORK_SIZE, prepare
 from rotest.register import RegistrationError, default_threads, register, set_threads
 from rotest.report import write_report
@@ -63,6 +70,15 @@ def build_parser() -> argparse.ArgumentParser:
         default=default_threads(),
         help="OpenCV threads to use (default: %(default)s, half of the logical cores)",
     )
+    cmp.add_argument(
+        "--method",
+        choices=("bootstrap", "bayes", "both"),
+        default="bootstrap",
+        help=(
+            "interval method: bootstrap, bayes (needs the optional 'bayes' extra) or both; "
+            "with both the main interval is the bootstrap one (default: %(default)s)"
+        ),
+    )
     cmp.add_argument("--out", default="results", help="output directory (default: %(default)s)")
     ui = sub.add_parser(
         "ui",
@@ -98,21 +114,33 @@ def main(argv: Sequence[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
     if args.command == "ui":
         return _run_ui(args.port)
+    if args.method != "bootstrap" and not bayes_available():
+        print(
+            f"error: --method {args.method} needs the optional 'bayes' extra; {INSTALL_HINT}",
+            file=sys.stderr,
+        )
+        return 1
     try:
         set_threads(args.threads)
         moving = prepare(args.moving, args.mask_moving, args.work_size)
         reference = prepare(args.reference, args.mask_reference, args.work_size)
         result = register(moving, reference)
-        ci = angle_ci95(result)
+        boot_ci = angle_ci95(result) if args.method != "bayes" else None
+        bayes = fit_bayes(result) if args.method != "bootstrap" else None
         spatial = spatial_check(result)
-        warnings = write_report(args.out, moving, reference, result, ci, spatial)
+        warnings = write_report(args.out, moving, reference, result, boot_ci, spatial, bayes)
     except RegistrationError as exc:
         print(f"error: registration failed, not enough reliable matches: {exc}", file=sys.stderr)
         return 1
-    except (ValueError, OSError) as exc:
+    except (BayesUnavailableError, BayesDiagnosticsError, ValueError, OSError) as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 1
 
+    if boot_ci is not None:
+        ci, label = boot_ci, "bootstrap"
+    else:
+        assert bayes is not None
+        ci, label = bayes.ci95, "bayes"
     print(
         f"angle: {result.angle_cw_deg:.3f} deg clockwise "
         f"(95% CI {ci[0]:.3f} to {ci[1]:.3f}), scale: {result.scale:.4f}"
@@ -120,8 +148,15 @@ def main(argv: Sequence[str] | None = None) -> int:
     dev = "n/a" if spatial.angle_dev_deg is None else f"{spatial.angle_dev_deg:.4f}"
     print(
         f"angle uncertainty: +-{angle_uncertainty(ci, spatial):.3f} deg "
-        f"(bootstrap {(ci[1] - ci[0]) / 2:.4f} + spatial {dev})"
+        f"({label} {(ci[1] - ci[0]) / 2:.4f} + spatial {dev})"
     )
+    if bayes is not None:
+        ess = min(bayes.ess_bulk_min, bayes.ess_tail_min)
+        print(
+            f"bayes: median {bayes.angle_median_deg:.3f} deg, 95% credible interval "
+            f"{bayes.ci95[0]:.3f} to {bayes.ci95[1]:.3f} "
+            f"(r_hat {bayes.r_hat_max:.3f}, ess {ess:.0f}, divergences {bayes.divergences})"
+        )
     for warning in warnings:
         print(f"warning: {warning}", file=sys.stderr)
     print(f"outputs written to {args.out}")

@@ -200,6 +200,9 @@ def _fit(angles: np.ndarray) -> BayesFit:
         angles=angles, angle_median_deg=10.02, angle_mean_deg=10.01, ci95=(9.9, 10.14),
         nu=4.0, sigma_px=0.5, r_hat_max=1.002, ess_bulk_min=800.0, ess_tail_min=600.0,
         divergences=0, chains=2, draws=500, tune=500,
+        scale_median=1.0, scale_ci95=(0.99, 1.01), translation_px_median=(2.0, -1.0),
+        translation_px_ci95=((1.5, 2.5), (-1.5, -0.5)),
+        matrix_work=np.array([[1.0, 0.0, 2.0], [0.0, 1.0, -1.0]]),
     )  # fmt: skip
 
 

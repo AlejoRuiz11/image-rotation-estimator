@@ -24,12 +24,14 @@ import importlib.util
 import logging
 import warnings
 from collections.abc import Iterator
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Any
 
 import numpy as np
+from numpy.typing import NDArray
 
-from rotest.register import Progress, RegistrationError, Result
+from rotest.geometry import normalize_angle, to_matrix
+from rotest.register import Progress, RegistrationError, Result, inlier_residuals
 from rotest.uncertainty import _wrap, ci95_from_angles
 
 CHAINS = 4
@@ -74,6 +76,11 @@ class BayesFit:
     chains: int
     draws: int
     tune: int
+    scale_median: float  # original-image scale, posterior median
+    scale_ci95: tuple[float, float]
+    translation_px_median: tuple[float, float]  # original pixels
+    translation_px_ci95: tuple[tuple[float, float], tuple[float, float]]  # ((tx_lo, tx_hi), (ty_lo, ty_hi))
+    matrix_work: NDArray[np.float64]  # (2, 3) posterior-median similarity in working pixels
 
 
 def bayes_available() -> bool:
@@ -131,6 +138,26 @@ def _normalise(points: np.ndarray) -> tuple[np.ndarray, float]:
     return centred / radius, radius
 
 
+def _draw_similarity(
+    a: np.ndarray, b: np.ndarray, tx: np.ndarray, ty: np.ndarray, src: np.ndarray, dst: np.ndarray
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Map normalised-model draws back to working-pixel similarities.
+
+    With `k = r_d / r_s` (RMS radii of `dst` and `src`), the draw is `A = k * [[a, -b], [b, a]]`
+    and `t = m_d + r_d * (tx, ty) - A @ m_s`. Returns `(theta_deg, scale_w, translation_w)` with
+    shapes `(n,)`, `(n,)` and `(n, 2)`.
+    """
+    _, r_s = _normalise(src)
+    _, r_d = _normalise(dst)
+    m_s, m_d = src.mean(axis=0), dst.mean(axis=0)
+    k = r_d / r_s
+    theta = np.degrees(np.arctan2(b, a))
+    scale_w = k * np.hypot(a, b)
+    a_m_s = k * np.stack([a * m_s[0] - b * m_s[1], b * m_s[0] + a * m_s[1]], axis=1)
+    translation_w = m_d + r_d * np.stack([tx, ty], axis=1) - a_m_s
+    return theta, scale_w, translation_w
+
+
 def _diagnostics(idata: Any) -> tuple[float, float, float, int]:
     """Worst-case R-hat, minimum bulk/tail ESS over all parameters, and divergence count."""
     import arviz as az
@@ -155,11 +182,13 @@ def fit_bayes(
     tune: int = TUNE,
     seed: int = SEED,
     progress: Progress | None = None,
+    reference_scale_factor: float = 1.0,
 ) -> BayesFit:
-    """Sample the posterior of the rotation angle from the inlier pairs of `result`.
+    """Sample the posterior of the similarity from the inlier pairs of `result`.
 
-    The point estimate stays the least-squares one; this only adds a credible interval. Chains
-    run sequentially (`cores=1`) so results are reproducible and no subprocesses are spawned.
+    Gives posterior medians and 95% credible intervals for angle, scale and translation.
+    `reference_scale_factor` is the reference's working pixels per original pixel; it only
+    converts the translation to original pixels. Chains run sequentially (`cores=1`) so results are reproducible and no subprocesses are spawned.
     Raises `BayesUnavailableError` without PyMC, `ValueError` for fewer than 2 chains,
     `RegistrationError` for degenerate points and `BayesDiagnosticsError` if R-hat > `RHAT_FAIL`.
     """
@@ -197,13 +226,29 @@ def fit_bayes(
         )
 
     post = idata.posterior
-    theta = np.degrees(np.arctan2(np.asarray(post["b"]), np.asarray(post["a"]))).ravel()
+    theta, scale_w, translation_w = _draw_similarity(
+        np.asarray(post["a"]).ravel(),
+        np.asarray(post["b"]).ravel(),
+        np.asarray(post["tx"]).ravel(),
+        np.asarray(post["ty"]).ravel(),
+        result.src_pts,
+        result.dst_pts,
+    )
     angles = result.angle_cw_deg + np.asarray(_wrap(theta - result.angle_cw_deg))
+    median = float(np.median(angles))
+    # Report the median in (-180, 180]; shifting every draw by the same multiple of 360 keeps the interval contiguous.
+    angles = angles - (median - normalize_angle(median))
+    s_ls = float(np.hypot(result.matrix_work[0, 0], result.matrix_work[1, 0]))
+    scale = scale_w * result.scale / s_ls
+    translation = translation_w / reference_scale_factor
+    t_lo, t_med, t_hi = np.percentile(translation, [2.5, 50.0, 97.5], axis=0)
+    angle_median = float(np.median(angles))
+    matrix_work = to_matrix(angle_median, float(np.median(scale_w)), *np.median(translation_w, axis=0))
     if progress:
         progress("bayes", 1.0)
     return BayesFit(
         angles=angles,
-        angle_median_deg=float(np.median(angles)),
+        angle_median_deg=angle_median,
         angle_mean_deg=float(np.mean(angles)),
         ci95=ci95_from_angles(angles),
         nu=float(np.median(np.asarray(post["nu"]))),
@@ -215,6 +260,27 @@ def fit_bayes(
         chains=chains,
         draws=draws,
         tune=tune,
+        scale_median=float(np.median(scale)),
+        scale_ci95=(float(np.percentile(scale, 2.5)), float(np.percentile(scale, 97.5))),
+        translation_px_median=(float(t_med[0]), float(t_med[1])),
+        translation_px_ci95=((float(t_lo[0]), float(t_hi[0])), (float(t_lo[1]), float(t_hi[1]))),
+        matrix_work=matrix_work,
+    )
+
+
+def point_result(result: Result, fit: BayesFit) -> Result:
+    """Replace the least-squares estimate in `result` by the posterior medians of `fit`.
+
+    Inliers, matches and points are untouched; the residual is recomputed with the new matrix.
+    """
+    moved = replace(result, matrix_work=fit.matrix_work)
+    rms = float(np.sqrt(np.mean(inlier_residuals(moved) ** 2)))
+    return replace(
+        moved,
+        angle_cw_deg=fit.angle_median_deg,
+        scale=fit.scale_median,
+        translation_px=fit.translation_px_median,
+        residual_rms_px=rms,
     )
 
 

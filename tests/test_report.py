@@ -194,6 +194,11 @@ def _bayes_fit(**overrides: object) -> BayesFit:
         chains=4,
         draws=1000,
         tune=1000,
+        scale_median=1.02,
+        scale_ci95=(1.01, 1.03),
+        translation_px_median=(5.0, -3.0),
+        translation_px_ci95=((4.5, 5.5), (-3.5, -2.5)),
+        matrix_work=np.array([[1.0, 0.0, 5.0], [0.0, 1.0, -3.0]]),
     )
     return replace(base, **overrides)  # type: ignore[arg-type]
 

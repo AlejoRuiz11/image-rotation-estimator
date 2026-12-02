@@ -21,7 +21,7 @@ focus is **verification**:
 | Feature | Method |
 |---|---|
 | Feature-based registration | SIFT + ratio test + RANSAC (similarity) + least-squares refinement |
-| Uncertainty | Bootstrap over inlier matches (95 % interval), or optionally a Bayesian credible interval |
+| Uncertainty | Bootstrap over inlier matches (95 % interval), or optionally a Bayesian posterior median and credible interval |
 | Visual evidence | Overlay and checkerboard of the aligned images |
 | Quality warnings | Few inliers, high residual, implausible scale |
 
@@ -40,8 +40,11 @@ the logical cores), `--method` (`bootstrap`, `bayes` or `both`, default `bootstr
 `results`). It writes `results.json`, `overlay.png`, `checkerboard.png`
 and `summary.md`. Feature matching uses FLANN with a fixed seed, so repeated runs give the same result.
 
-The Bayesian interval needs an optional extra: `uv sync --all-extras` (or `pip install 'rotest[bayes]'`). See
-[Uncertainty: bootstrap vs Bayesian](#uncertainty-bootstrap-vs-bayesian).
+`--method bayes` replaces the least-squares estimate and the bootstrap interval with the Bayesian posterior median
+and credible interval; `both` keeps the least-squares + bootstrap values as the main result and adds the Bayesian
+ones next to them. The Bayesian method needs an optional extra: `uv sync --all-extras` (or
+`pip install 'rotest[bayes]'`). See
+[Estimation and uncertainty](#estimation-and-uncertainty-least-squares--bootstrap-vs-bayesian).
 
 ### Output (`results.json`, schema v3)
 
@@ -50,72 +53,148 @@ Besides the angle, its bootstrap interval `angle_ci95`, scale, translation, inli
 - `angle_uncertainty_deg`: total uncertainty, the bootstrap interval combined with a spatial consistency check;
 - `spatial_check`: the angle re-estimated in several image regions and its deviation from the global angle
   (`angle_dev_deg`), which exposes systematic errors that the bootstrap alone cannot see;
-- `interval_method`: `bootstrap`, `bayes` or `both`, as requested;
-- `bayes`: the credible interval and sampler diagnostics, or `null` if the Bayesian method was not requested.
-  With `both`, the main interval (`angle_ci95`) is still the bootstrap one.
+- `interval_method`: `bootstrap` or `bayes`, the source of `angle_ci95`;
+- `point_estimate_method`: `least_squares` or `bayes`, the source of the angle, scale and translation (posterior
+  medians with `--method bayes`);
+- `bayes`: `null` if the Bayesian method was not requested; otherwise the posterior summaries
+  (`angle_median_deg`, `angle_mean_deg`, `ci95`, `scale_median`, `scale_ci95`, `translation_px_median`,
+  `translation_px_ci95`), the fitted Student-t parameters (`nu`, `sigma_px`), the sampler diagnostics
+  (`r_hat_max`, `ess_bulk_min`, `ess_tail_min`, `divergences`) and the settings (`chains`, `draws`, `tune`).
+  With `both`, the main values (`angle_ci95`, angle, scale, translation) are still the least-squares and
+  bootstrap ones.
 
 **Limitation:** with real data the total uncertainty still underestimates the variation between runs with
 different match sets by about 2x. Treat it as a lower
 bound when precision better than about 0.1 degrees matters.
 
-## Uncertainty: bootstrap vs Bayesian
+## Estimation and uncertainty: least squares + bootstrap vs Bayesian
 
-**Bootstrap (default).** Resamples the inlier matches with replacement and refits the similarity each time; the
-95 % interval is the percentile range of the refitted angles. It is fast and needs no extra dependencies.
+Two questions are answered separately: *what is the angle?* (the estimator) and *how sure are we?* (the
+uncertainty). By default the angle comes from least squares and the interval from a bootstrap. With
+`--method bayes` both come from one Bayesian model instead. You do not need to know Bayesian statistics to use
+it: the glossary at the end of this section defines every term in one line.
 
-**Bayesian (`--method bayes`).** Fits a linear model on the normalized inlier points with a Student-t likelihood
-(heavy tails, so matches that are slightly wrong do not dominate), with the degrees of freedom estimated from the
-data and weak priors, and samples it with NUTS (PyMC). The 95 % credible interval comes from the posterior of
-the angle. The point estimate remains the least-squares one. Sampler diagnostics (R-hat, effective sample size,
-divergences) are reported and produce warnings; a clearly non-converged fit is an error.
+### The pipeline, step by step
 
-`--method both` reports the two side by side.
+| Step | What it does | What it does NOT do |
+|---|---|---|
+| 1. SIFT | Finds distinctive points in each image and describes them. | Does not decide which points correspond or which are correct. |
+| 2. Matching + RANSAC | Pairs points, then keeps the pairs that agree with one similarity transform within 3 px (the inliers). Discards grossly wrong pairs, even when most pairs are wrong. | Cannot tell apart errors smaller than its 3 px threshold: a "nearly right" pair passes like a perfect one. |
+| 3a. Least squares (default) | Fits rotation, scale and translation to all inliers, each one weighing the same. | Does not down-weight inliers that are slightly off. |
+| 3b. Bayesian (`--method bayes`) | Fits the same model with a Student-t likelihood, so slightly wrong inliers weigh less, and reports the posterior median. | Does not clean up the matches: it works on the RANSAC inliers, not on the raw pairs. |
+| 4a. Bootstrap (default) | Resamples the inliers with replacement, refits each time, and takes the 95 % percentile range of the angles. | Does not model the noise; it only shows how much the fit changes with the sample. |
+| 4b. Posterior | Takes the 95 % credible interval from the same posterior that gave the estimate. | Does not check the sampler for you beyond reporting R-hat, ESS and divergences (read them). |
+| 5. Spatial check | Re-estimates the angle in image regions; their disagreement exposes systematic error. | Is not part of either interval: it is added on top as `angle_uncertainty_deg`. |
 
-### Benchmark
+### Why RANSAC is not replaced by the Bayesian model
 
-The benchmark builds synthetic pairs with a known angle, runs the real registration pipeline, and checks how often
-the 95 % interval contains the truth (coverage; the ideal is 0.95). Scenarios vary the number of inliers and the
-share of outliers that lie within the RANSAC threshold. 100 replicates per scenario, seed 0; the bootstrap uses 1000 resamples and the Bayesian method 2 chains × 500 tuning + 500 draws (the benchmark defaults, chosen for run time; `rotest compare` uses 4 chains × 1000 draws, so it is slower per pair than the times below); the SE column is
-the binomial standard error of the coverage. A failed Bayesian fit counts as not covering.
+RANSAC is fast and very robust when most of the raw pairs are completely wrong, which is the normal case after
+feature matching. A Bayesian model fitted to all pairs would be much slower, and the sampler could settle on a
+wrong solution when the outliers are the majority. So RANSAC does the coarse cleaning and the Bayesian model
+refines what is left: the pairs that are almost right and pass the threshold.
 
-| Scenario | Inliers | Outliers | Method | Coverage | +/-SE | Mean width (deg) | Median time (s) | Failures |
-|---|---|---|---|---|---|---|---|---|
-| n30_c0 | 30 | 0% | bootstrap | 0.940 | 0.024 | 0.0593 | 0.03 | 0 |
-| n30_c0 | 30 | 0% | bayes | 0.960 | 0.020 | 0.0422 | 1.69 | 0 |
-| n30_c20 | 30 | 20% | bootstrap | 0.950 | 0.022 | 0.1076 | 0.03 | 0 |
-| n30_c20 | 30 | 20% | bayes | 0.950 | 0.022 | 0.0651 | 1.62 | 0 |
-| n100_c0 | 100 | 0% | bootstrap | 0.900 | 0.030 | 0.0318 | 0.03 | 0 |
-| n100_c0 | 100 | 0% | bayes | 0.970 | 0.017 | 0.0184 | 1.53 | 0 |
-| n100_c20 | 100 | 20% | bootstrap | 0.950 | 0.022 | 0.0586 | 0.03 | 0 |
-| n100_c20 | 100 | 20% | bayes | 0.960 | 0.020 | 0.0237 | 1.57 | 0 |
-| n300_c0 | 300 | 0% | bootstrap | 0.910 | 0.029 | 0.0188 | 0.04 | 0 |
-| n300_c0 | 300 | 0% | bayes | 0.950 | 0.022 | 0.0098 | 1.44 | 0 |
-| n300_c20 | 300 | 20% | bootstrap | 0.880 | 0.032 | 0.0334 | 0.04 | 0 |
-| n300_c20 | 300 | 20% | bayes | 0.930 | 0.026 | 0.0128 | 1.45 | 0 |
+### What the Bayesian model adds
 
-![Coverage of the 95 % interval by scenario and method](docs/img/benchmark_coverage.png)
+- **Robustness to "almost right" pairs.** The Student-t likelihood has heavy tails, so a pair that is a few pixels
+  off pulls the fit less than it does in least squares. The degrees of freedom are estimated from the data.
+- **A coherent estimator and interval.** The posterior median and the credible interval come from the same
+  posterior, so the median always lies inside the interval. With least squares + bootstrap they come from two
+  different procedures.
+- **The full distribution, with diagnostics.** You get the whole posterior of the angle (and of scale and
+  translation), plus R-hat, effective sample size and divergence counts that tell you whether to trust the fit.
+  A clearly non-converged fit is an error.
 
-Reproduce it with `uv run rotest benchmark --method both --out bench` (needs the `bayes` extra; the full run took
-about 20 minutes on a laptop CPU, and `--quick` takes a few minutes). Results are deterministic for a given seed;
-times depend on the machine.
+It needs an optional extra (`uv sync --all-extras`) and is slower, so the bootstrap stays the default.
 
-### What the numbers show and when to use each
+### Measured advantages
 
-- In these simulations the bootstrap interval is somewhat too narrow: coverage 0.88 to 0.95. It covered 0.88 to 0.91
-  in n100_c0, n300_c0 and n300_c20, but 0.95 in n100_c20 (and 0.94 to 0.95 with n = 30); with 100 replicates the SE
-  is about 0.03. The Bayesian interval covered 0.93 to 0.97 and was about 29 to 62 % narrower than the bootstrap
-  one in every scenario.
-- The Bayesian method costs about 1.5 s per pair in the benchmark configuration against about 0.03 s for the bootstrap.
-- The width advantage of the Bayesian interval was larger with outliers inside the RANSAC threshold (40 to 62 %
-  narrower with 20 % outliers, 29 to 48 % without). In coverage the largest gap was in n100_c0 (0.970 against
-  0.900), not in the outlier scenarios. Use the bootstrap
-  for quick runs and many pairs; consider `--method bayes` or `both` when outliers within the threshold are
-  likely or when the interval matters enough to cross-check it. With 30 inliers the two methods covered about
-  equally (0.94 to 0.96). The default stays the bootstrap.
-- Both methods assume independent inlier matches and a rigid similarity (rotation, uniform scale, translation).
-  Neither covers systematic error, such as distortion or relief displacement: that is what the spatial check is
-  for. The benchmark is synthetic, so real images may behave differently; check the diagnostics before
-  trusting the Bayesian interval.
+The benchmark builds synthetic pairs with a known angle, runs the real registration pipeline, and compares each
+method with the truth. Scenarios vary the number of inliers and the share of outliers that lie within the RANSAC
+threshold (the hard case: they pass RANSAC). 100 replicates per scenario, seed 0. The `bootstrap` rows report the
+least-squares estimate and its bootstrap interval; the `bayes` rows report the posterior median and credible
+interval. Coverage is how often the 95 % interval contains the truth (ideal: 0.95); `+/-SE` is its binomial
+standard error; `Wins` counts the replicates (out of 100) where that method's angle error was strictly smaller
+than the other's; a failed Bayesian fit counts as not covering.
+
+| Scenario | Inliers | Outliers | Method | Coverage | +/-SE | Mean width (deg) | Mean err (deg) | Median err (deg) | P95 err (deg) | Wins | Median time (s) | Failures |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| n30_c0 | 30 | 0% | bootstrap | 0.940 | 0.024 | 0.0593 | 0.0124 | 0.0088 | 0.0319 | 25 | 0.03 | 0 |
+| n30_c0 | 30 | 0% | bayes | 0.960 | 0.020 | 0.0422 | 0.0075 | 0.0065 | 0.0199 | 75 | 2.19 | 0 |
+| n30_c20 | 30 | 20% | bootstrap | 0.950 | 0.022 | 0.1076 | 0.0211 | 0.0213 | 0.0516 | 26 | 0.03 | 0 |
+| n30_c20 | 30 | 20% | bayes | 0.950 | 0.022 | 0.0651 | 0.0110 | 0.0078 | 0.0365 | 74 | 1.77 | 0 |
+| n100_c0 | 100 | 0% | bootstrap | 0.900 | 0.030 | 0.0318 | 0.0076 | 0.0069 | 0.0176 | 20 | 0.03 | 0 |
+| n100_c0 | 100 | 0% | bayes | 0.970 | 0.017 | 0.0184 | 0.0035 | 0.0030 | 0.0089 | 80 | 1.62 | 0 |
+| n100_c20 | 100 | 20% | bootstrap | 0.950 | 0.022 | 0.0586 | 0.0110 | 0.0084 | 0.0283 | 16 | 0.03 | 0 |
+| n100_c20 | 100 | 20% | bayes | 0.960 | 0.020 | 0.0237 | 0.0041 | 0.0033 | 0.0108 | 84 | 1.74 | 0 |
+| n300_c0 | 300 | 0% | bootstrap | 0.910 | 0.029 | 0.0188 | 0.0045 | 0.0038 | 0.0106 | 20 | 0.04 | 0 |
+| n300_c0 | 300 | 0% | bayes | 0.950 | 0.022 | 0.0098 | 0.0019 | 0.0014 | 0.0045 | 80 | 1.47 | 0 |
+| n300_c20 | 300 | 20% | bootstrap | 0.880 | 0.032 | 0.0334 | 0.0081 | 0.0065 | 0.0197 | 18 | 0.04 | 0 |
+| n300_c20 | 300 | 20% | bayes | 0.930 | 0.026 | 0.0128 | 0.0026 | 0.0018 | 0.0066 | 82 | 1.47 | 0 |
+| n100_c40 | 100 | 40% | bootstrap | 0.960 | 0.020 | 0.0770 | 0.0143 | 0.0132 | 0.0350 | 28 | 0.03 | 0 |
+| n100_c40 | 100 | 40% | bayes | 0.960 | 0.020 | 0.0448 | 0.0073 | 0.0067 | 0.0179 | 72 | 1.72 | 0 |
+
+![Coverage of the 95 % interval, width and angle error by scenario and method](docs/img/benchmark_coverage.png)
+
+What the table shows:
+
+- **Angle error.** The Bayesian estimate had the smaller mean error in all 7 scenarios and won 72 to 84 of the 100
+  replicates. With 20 % outliers inside the threshold and 300 inliers the mean error was 0.0026 deg against 0.0081
+  deg, and the P95 error 0.0066 against 0.0197. In the 40 % scenario (n100_c40) the mean error was 0.0073 against
+  0.0143 and the P95 error 0.0179 against 0.0350. The bootstrap column (least squares) still won 16 to 28
+  replicates per scenario, so Bayes is better on average, not on every pair.
+- **Interval width.** The Bayesian interval was narrower in every scenario, by 29 % (n30_c0, 0.0422 against
+  0.0593) up to 62 % (n300_c20, 0.0128 against 0.0334); the percentages are 1 - bayes width / bootstrap width. It
+  was 39 % to 62 % narrower with 20 % outliers, 29 % to 48 % without, and 42 % with 40 %.
+- **Coverage.** The bootstrap covered 0.88 to 0.96 and the Bayesian interval 0.93 to 0.97, so the narrower
+  Bayesian interval did not lose coverage. The largest gaps were in n300_c20 (0.930 against 0.880), n100_c0
+  (0.970 against 0.900) and n300_c0 (0.950 against 0.910). But Bayes is not better everywhere: coverage was equal
+  in n30_c20 (0.950) and n100_c40 (0.960), and in n100_c20 the bootstrap was closer to 0.95 (0.950 against 0.960).
+  With 100 replicates the SE is 0.017 to 0.032, so most of these differences are within about two standard errors.
+- **Cost.** The median time per fit was 1.47 to 2.19 s for Bayes against 0.03 to 0.04 s for the bootstrap, in the
+  benchmark configuration. `rotest compare` uses more draws (4 chains x 1000 draws), so it is slower still.
+
+### When to use each, and limits
+
+- Use the default (least squares + bootstrap) for quick runs, many pairs, or when you do not want the extra
+  dependency. Consider `--method bayes` when slightly wrong matches are likely (the "within the threshold"
+  outliers above) or when you want the posterior and its diagnostics, and `--method both` to compare the two on
+  the same pair.
+- The benchmark is synthetic; real images may behave differently. Check the Bayesian diagnostics before trusting
+  the interval.
+- Both methods assume independent inlier pairs and a rigid similarity (rotation, uniform scale, translation).
+- Neither interval covers systematic error, such as distortion or relief displacement. That is what the spatial
+  check is for.
+- With real data the total uncertainty still underestimates the variation between runs with different match sets
+  by about 2x, so treat it as a lower bound when precision better than about 0.1 degrees matters.
+
+### Reproduce the benchmark
+
+```bash
+uv run rotest benchmark --method both --out bench
+```
+
+This needs the `bayes` extra. The full run takes roughly 25 minutes on a laptop CPU; `--quick` (only the
+100-inlier scenarios, few replicates) takes a few minutes. Results are deterministic for a given seed; times
+depend on the machine. Configuration: 100 replicates, seed 0; bootstrap with 1000 resamples; Bayesian with 2
+chains, 500 tuning steps and 500 draws.
+
+### Glossary
+
+- **Inlier:** a matched pair of points that agrees with the fitted transform (here, within 3 px in RANSAC).
+- **Outlier:** a matched pair that does not correspond to the same real point; the dangerous ones are those close
+  enough to pass the threshold.
+- **Least squares:** the fit that minimizes the sum of squared residuals; every pair weighs the same.
+- **Bootstrap:** refit many times on random resamples (with replacement) of the pairs, and use the spread of the
+  results as the uncertainty.
+- **Posterior:** the probability distribution of the parameters after seeing the data, given the model and priors.
+- **Posterior median:** the middle value of the posterior; used as the estimate with `--method bayes`.
+- **Credible interval:** the range holding 95 % of the posterior probability.
+- **Coverage:** the share of repeated experiments in which the interval contains the true value (ideal 0.95).
+- **Student-t:** a bell-shaped noise model with heavy tails, so a few large errors do not dominate the fit.
+- **NUTS:** the sampler (No-U-Turn Sampler, in PyMC) that draws values from the posterior.
+- **R-hat:** compares independent chains; values near 1.00 mean they agree and the sampler converged.
+- **ESS:** effective sample size, the number of independent draws the chain is worth; low values mean a noisy
+  interval.
 
 ## Example with public imagery
 

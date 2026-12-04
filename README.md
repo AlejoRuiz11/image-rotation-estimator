@@ -106,6 +106,45 @@ refines what is left: the pairs that are almost right and pass the threshold.
 
 It needs an optional extra (`uv sync --all-extras`) and is slower, so the bootstrap stays the default.
 
+### How the Bayesian fit works
+
+**Why least squares gets pulled.** Least squares minimizes the sum of squared residuals, so each residual counts
+with its square. Suppose that after RANSAC 90 inliers are off by about 0.5 px and 10 "almost right" ones by about
+2.5 px. Their shares of the sum are 90 x 0.25 = 22.5 and 10 x 6.25 = 62.5: 10 % of the pairs carry about three
+quarters of what the fit minimizes, so the angle moves mostly to accommodate them. Least squares is the best choice
+only when the noise is Gaussian, and under Gaussian noise of 0.5 px a 2.5 px error is almost impossible.
+
+**The Student-t likelihood as automatic weighting.** A Student-t fit behaves like a weighted least squares in
+which each residual r gets the weight w = (nu + 1) / (nu + (r / sigma)^2), where sigma is the noise scale and nu
+the degrees of freedom. With sigma = 0.5 px and nu = 3, a residual of 0.5 px gets w = 1.0 and one of 2.5 px gets
+w = 0.14, about seven times less. Nobody labels the pairs: the weights follow from the residuals. sigma and nu are
+estimated together with the transform. With clean data nu comes out large, the weights tend to 1 and the fit
+approaches least squares, so little is lost when there are no bad pairs.
+
+**Why sampling (MCMC) is needed.** The model has six unknowns (a, b, tx, ty, sigma, nu). Their posterior has a
+formula, up to a constant, but no closed form for its median or percentiles, and a grid of 100 values per unknown
+would need 10^12 evaluations. Markov chain Monte Carlo draws samples from the posterior instead. A chain moves
+through the parameter space, each step depending on the previous one, and spends time in each region in proportion
+to its probability. The visited angles form the posterior of the angle: their median is the estimate and their
+2.5 and 97.5 percentiles are the interval. The same draws give scale and translation. NUTS, a form of Hamiltonian
+Monte Carlo, uses the gradient of the log-posterior to take long, well-directed steps and tunes its step size in a
+warm-up phase, so it needs far fewer steps than a random walk. The 1.5 to 2 s per fit are these steps.
+
+**Checking the sampler.** Several chains start from different points.
+- **R-hat** compares the chains: near 1.00 means they describe the same distribution. rotest warns above 1.01 and
+  stops above 1.1.
+- **ESS** is how many independent draws the correlated chain is worth; a low ESS means noisy percentiles.
+- **Divergences** mean the sampler hit a region it could not follow accurately, and the draws near it may be
+  biased.
+
+**What is Bayesian and what is not.** The robustness comes from the Student-t likelihood. A robust non-Bayesian fit
+would also down-weight the almost-right pairs, for example an M-estimator (Huber, or a Student-t maximum-likelihood
+fit by iteratively reweighted least squares) with a bootstrap for the interval. rotest does not benchmark that
+alternative. What the Bayesian treatment adds is this:
+- sigma and nu are estimated jointly with the transform, and their uncertainty flows into the interval;
+- the estimate and interval of angle, scale and translation all come from one posterior, with diagnostics that say
+  whether to trust them.
+
 ### Measured advantages
 
 The benchmark builds synthetic pairs with a known angle, runs the real registration pipeline, and compares each
@@ -191,6 +230,10 @@ chains, 500 tuning steps and 500 draws.
 - **Credible interval:** the range holding 95 % of the posterior probability.
 - **Coverage:** the share of repeated experiments in which the interval contains the true value (ideal 0.95).
 - **Student-t:** a bell-shaped noise model with heavy tails, so a few large errors do not dominate the fit.
+- **Degrees of freedom (nu):** the Student-t parameter for tail weight; small means heavy tails, large means
+  nearly Gaussian. Estimated from the data.
+- **MCMC:** Markov chain Monte Carlo; draws samples from a distribution that cannot be computed in closed form.
+- **Divergence:** a NUTS step that failed to follow the posterior accurately; many of them mean biased draws.
 - **NUTS:** the sampler (No-U-Turn Sampler, in PyMC) that draws values from the posterior.
 - **R-hat:** compares independent chains; values near 1.00 mean they agree and the sampler converged.
 - **ESS:** effective sample size, the number of independent draws the chain is worth; low values mean a noisy
